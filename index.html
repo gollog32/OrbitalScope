@@ -274,9 +274,14 @@
       <div id="viewportContainer" class="relative flex-1 min-h-0 w-full h-full bg-[#03060c] select-none touch-none overflow-hidden" style="min-height: 160px; flex: 1 1 0%;">
         <video id="arCameraVideo" autoplay playsinline muted class="hidden absolute inset-0 w-full h-full object-cover pointer-events-none" style="transform-origin: center center;"></video>
         <canvas id="orbitalCanvas" class="absolute inset-0 w-full h-full block cursor-crosshair z-10" style="width: 100%; height: 100%; display: block;"></canvas>
-        <div id="arStatusPill" class="hidden absolute top-2 left-2 z-20 px-2.5 py-1 rounded-full bg-slate-950/80 backdrop-blur-md border border-emerald-400/60 font-mono-tech text-[10px] text-emerald-300 flex items-center gap-1.5 pointer-events-none shadow-lg">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-          <span id="arStatusText">AR LIVE 30Hz</span>
+        <div id="arStatusPill" class="hidden absolute top-2 left-2 z-20 flex items-center gap-1.5 shadow-lg">
+          <div class="px-2.5 py-1 rounded-full bg-slate-950/85 backdrop-blur-md border border-emerald-400/60 font-mono-tech text-[10px] text-emerald-300 flex items-center gap-1.5 pointer-events-none">
+            <span id="arVisDot" class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            <span id="arStatusText">AR LIVE</span>
+          </div>
+          <button id="btnToggleArVisualTrack" type="button" onclick="toggleArVisualTracking()" class="px-2 py-1 rounded-full bg-cyan-950/85 hover:bg-cyan-900/90 backdrop-blur-md border border-cyan-400/60 font-mono-tech text-[10px] font-semibold text-cyan-200 transition shadow">
+            Vis Align: ON
+          </button>
         </div>
         <button id="iosAutoStartSensorOverlay" type="button" onclick="unlockSensorFromStartupOverlay()" class="hidden absolute inset-0 z-20 w-full h-full bg-slate-950/55 backdrop-blur-sm flex flex-col items-center justify-center gap-2 p-4 text-center cursor-pointer">
           <span class="px-4 py-2.5 rounded-2xl bg-cyan-500 text-slate-950 font-mono-tech font-bold text-xs sm:text-sm shadow-lg flex items-center gap-2">
@@ -639,7 +644,7 @@
           <label class="col-span-2 flex items-center justify-between gap-2 cursor-pointer bg-emerald-950/40 px-2.5 py-2 rounded-xl border border-emerald-500/40">
             <span class="flex items-center gap-2">
               <input id="chkArCamera" type="checkbox" onchange="toggleArCameraMode(this.checked)" class="rounded text-emerald-400 focus:ring-0" />
-              <span class="text-emerald-200 font-semibold">AR Live Sky Camera (Hi-Res 30Hz)</span>
+              <span class="text-emerald-200 font-semibold">AR Sky Camera + Visual Star Align</span>
             </span>
             <span id="arMenuBadge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">OFF</span>
           </label>
@@ -2751,8 +2756,20 @@
         baseFovDeg: 65.0,
         width: 0,
         height: 0,
-        fps: 30,
-        lastRenderPerfMs: 0
+        fps: 15,
+        lastRenderPerfMs: 0,
+        visualTrackEnabled: true,
+        lastVisionPerfMs: 0,
+        visionHz: 0,
+        visionDurationMs: 12,
+        stackFrames: 0,
+        stackMax: 4,
+        lastAzForStack: 0,
+        lastElForStack: 0,
+        detectedStars: [],
+        matchedPairs: [],
+        matchedCount: 0,
+        visualStatus: "Scanning"
       },
       livePositions: [],
       swarmPositions: [],
@@ -4281,11 +4298,37 @@
       vid.style.transform = `scale(${zoomScale.toFixed(3)})`;
     }
 
+    const arVisionCanvas = document.createElement("canvas");
+    const arVisionCtx = arVisionCanvas.getContext("2d", { willReadFrequently: true });
+    let arStackAccum = null;
+    let arStackW = 0;
+    let arStackH = 0;
+
+    function resetArVisionStack() {
+      if (arStackAccum) arStackAccum.fill(0);
+      state.ar.stackFrames = 0;
+    }
+
+    function toggleArVisualTracking() {
+      state.ar.visualTrackEnabled = !state.ar.visualTrackEnabled;
+      resetArVisionStack();
+      state.ar.detectedStars = [];
+      state.ar.matchedPairs = [];
+      state.ar.matchedCount = 0;
+      state.ar.visualStatus = state.ar.visualTrackEnabled ? "Scanning" : "Off";
+      updateArCameraUi();
+      showToast(state.ar.visualTrackEnabled
+        ? "Visual Star Alignment ON (4-frame low-light stacking at max usable rate)."
+        : "Visual Star Alignment paused (using Compass/Gyro only).");
+    }
+
     function updateArCameraUi() {
       const chk = document.getElementById("chkArCamera");
       const badge = document.getElementById("arMenuBadge");
       const pill = document.getElementById("arStatusPill");
       const text = document.getElementById("arStatusText");
+      const visBtn = document.getElementById("btnToggleArVisualTrack");
+      const visDot = document.getElementById("arVisDot");
       if (chk) chk.checked = state.ar.active;
       if (badge) {
         badge.textContent = state.ar.active ? "ON" : "OFF";
@@ -4297,10 +4340,282 @@
         if (state.ar.active) pill.classList.remove("hidden");
         else pill.classList.add("hidden");
       }
-      if (text && state.ar.active) {
-        const resLabel = state.ar.width && state.ar.height ? `${state.ar.width}x${state.ar.height}` : "HD";
-        text.textContent = `AR LIVE ${state.ar.fps || 30}Hz \u00b7 ${resLabel}`;
+      if (visBtn) {
+        visBtn.textContent = state.ar.visualTrackEnabled ? "Vis Align: ON" : "Vis Align: OFF";
+        visBtn.className = state.ar.visualTrackEnabled
+          ? "px-2 py-1 rounded-full bg-cyan-950/85 hover:bg-cyan-900/90 backdrop-blur-md border border-cyan-400/60 font-mono-tech text-[10px] font-semibold text-cyan-200 transition shadow"
+          : "px-2 py-1 rounded-full bg-slate-900/85 hover:bg-slate-800 backdrop-blur-md border border-slate-600/70 font-mono-tech text-[10px] font-semibold text-slate-400 transition shadow";
       }
+      if (visDot) {
+        visDot.className = state.ar.matchedCount > 0
+          ? "w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"
+          : "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
+      }
+      if (text && state.ar.active) {
+        if (!state.ar.visualTrackEnabled) {
+          text.textContent = `AR ${state.ar.fps || 15}Hz \u00b7 Manual`;
+        } else if (state.ar.matchedCount > 0) {
+          text.textContent = `AR ${state.ar.visionHz || state.ar.fps || 15}Hz \u00b7 VIS LOCK (${state.ar.matchedCount})`;
+        } else {
+          text.textContent = `AR ${state.ar.visionHz || state.ar.fps || 15}Hz \u00b7 Stack ${state.ar.stackFrames}/${state.ar.stackMax} \u00b7 ${state.ar.visualStatus}`;
+        }
+      }
+    }
+
+    function processArVisualStarTracking(nowPerfMs, viewW, viewH) {
+      if (!state.ar.active || !state.ar.visualTrackEnabled) return;
+      const vid = document.getElementById("arCameraVideo");
+      if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+
+      // Adaptive max usable frame rate: pace based on actual vision processing cost (min 55ms ~18Hz, adapts down automatically on heavy frames)
+      const minIntervalMs = Math.max(55, (state.ar.visionDurationMs || 12) * 2.6);
+      const dtMs = nowPerfMs - (state.ar.lastVisionPerfMs || 0);
+      if (dtMs < minIntervalMs) return;
+
+      const tStart = performance.now();
+      state.ar.lastVisionPerfMs = nowPerfMs;
+      if (dtMs > 0 && dtMs < 2000) {
+        const instHz = Math.round(1000 / dtMs);
+        state.ar.visionHz = state.ar.visionHz ? Math.round(state.ar.visionHz * 0.7 + instHz * 0.3) : instHz;
+      }
+
+      // Compute offscreen analysis size matching viewport aspect ratio (~260px on long side for fast 15Hz star detection)
+      const scaleTarget = 260 / Math.max(viewW, viewH);
+      const aw = Math.max(120, Math.round(viewW * scaleTarget));
+      const ah = Math.max(120, Math.round(viewH * scaleTarget));
+      if (aw !== arStackW || ah !== arStackH || !arStackAccum) {
+        arStackW = aw;
+        arStackH = ah;
+        arVisionCanvas.width = aw;
+        arVisionCanvas.height = ah;
+        arStackAccum = new Float32Array(aw * ah);
+        state.ar.stackFrames = 0;
+      }
+
+      // Check angular motion rate: reset temporal stack if panning quickly so trails are never mistaken for stars
+      const dAzPan = Math.abs(normalizeLon180(state.pointing.az - (state.ar.lastAzForStack || 0)));
+      const dElPan = Math.abs(state.pointing.el - (state.ar.lastElForStack || 0));
+      state.ar.lastAzForStack = state.pointing.az;
+      state.ar.lastElForStack = state.pointing.el;
+      const movedDeg = Math.hypot(dAzPan * Math.cos(state.pointing.el * DEG2RAD), dElPan);
+      if (movedDeg > 0.65) {
+        resetArVisionStack();
+      }
+
+      // Compute exact object-cover + pinch-zoom source crop from <video> to match #orbitalCanvas pixel-for-pixel
+      const vw = vid.videoWidth;
+      const vh = vid.videoHeight;
+      const videoAspect = vw / vh;
+      const viewAspect = viewW / viewH;
+      let cropW = vw;
+      let cropH = vh;
+      if (videoAspect > viewAspect) {
+        cropW = vh * viewAspect;
+      } else {
+        cropH = vw / viewAspect;
+      }
+      const zoomScale = Math.max(1.0, Math.min(4.5, (state.ar.baseFovDeg || 65.0) / Math.max(15.0, state.pointing.fov)));
+      cropW /= zoomScale;
+      cropH /= zoomScale;
+      const sx = (vw - cropW) * 0.5;
+      const sy = (vh - cropH) * 0.5;
+
+      try {
+        arVisionCtx.drawImage(vid, sx, sy, cropW, cropH, 0, 0, aw, ah);
+      } catch (e) {
+        return;
+      }
+      const imgData = arVisionCtx.getImageData(0, 0, aw, ah).data;
+      const totalPx = aw * ah;
+
+      // Temporal 4-frame low-light stacking (exponential moving stack once full for steady faint-star SNR boost)
+      const nextCount = Math.min(state.ar.stackMax, state.ar.stackFrames + 1);
+      const decay = state.ar.stackFrames >= state.ar.stackMax ? 0.72 : 1.0;
+      const addWeight = state.ar.stackFrames >= state.ar.stackMax ? 0.28 : 1.0;
+
+      let sumLuma = 0;
+      let sumLumaSq = 0;
+      for (let idx = 0, p = 0; idx < totalPx; idx++, p += 4) {
+        const luma = 0.299 * imgData[p] + 0.587 * imgData[p + 1] + 0.114 * imgData[p + 2];
+        const val = arStackAccum[idx] * decay + luma * addWeight;
+        arStackAccum[idx] = val;
+        const normVal = state.ar.stackFrames >= state.ar.stackMax ? val : (val / nextCount);
+        sumLuma += normVal;
+        sumLumaSq += normVal * normVal;
+      }
+      state.ar.stackFrames = nextCount;
+      const invNorm = state.ar.stackFrames >= state.ar.stackMax ? 1.0 : (1.0 / nextCount);
+
+      const meanLuma = sumLuma / totalPx;
+      const stdLuma = Math.sqrt(Math.max(1.0, sumLumaSq / totalPx - meanLuma * meanLuma));
+      const peakThreshold = meanLuma + Math.max(24, stdLuma * 3.8);
+
+      // Detect compact bright point sources (local maxima with dark surrounding annulus to reject clouds/buildings/daylight glare)
+      const rawPeaks = [];
+      const margin = 6;
+      for (let y = margin; y < ah - margin; y += 2) {
+        const rowOff = y * aw;
+        for (let x = margin; x < aw - margin; x += 2) {
+          const val = arStackAccum[rowOff + x] * invNorm;
+          if (val < peakThreshold) continue;
+
+          // Refine to exact 3x3 local maximum
+          let bestX = x, bestY = y, bestVal = val;
+          for (let dy = -1; dy <= 1; dy++) {
+            const r2 = (y + dy) * aw;
+            for (let dx = -1; dx <= 1; dx++) {
+              const v2 = arStackAccum[r2 + x + dx] * invNorm;
+              if (v2 > bestVal) {
+                bestVal = v2;
+                bestX = x + dx;
+                bestY = y + dy;
+              }
+            }
+          }
+
+          // Check compact star profile vs surrounding 5px ring (stars/planets are sharp peaks; clouds/glare are flat)
+          const ringAvg = (
+            arStackAccum[(bestY - 5) * aw + bestX] +
+            arStackAccum[(bestY + 5) * aw + bestX] +
+            arStackAccum[bestY * aw + (bestX - 5)] +
+            arStackAccum[bestY * aw + (bestX + 5)]
+          ) * 0.25 * invNorm;
+          const contrast = bestVal - ringAvg;
+          if (contrast < Math.max(18, stdLuma * 2.6)) continue;
+
+          // Sub-pixel intensity-weighted centroid in 5x5 window
+          let wSum = 0, cxSum = 0, cySum = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            const r3 = (bestY + dy) * aw;
+            for (let dx = -2; dx <= 2; dx++) {
+              const wVal = Math.max(0, arStackAccum[r3 + bestX + dx] * invNorm - ringAvg);
+              wSum += wVal;
+              cxSum += (bestX + dx) * wVal;
+              cySum += (bestY + dy) * wVal;
+            }
+          }
+          if (wSum <= 0) continue;
+          const subX = cxSum / wSum;
+          const subY = cySum / wSum;
+          rawPeaks.push({
+            x: (subX / aw) * viewW,
+            y: (subY / ah) * viewH,
+            snr: contrast / Math.max(1, stdLuma),
+            val: bestVal
+          });
+        }
+      }
+
+      // Non-maximum suppression (merge detections within 14px) and keep top 12 brightest point sources
+      rawPeaks.sort((a, b) => b.snr - a.snr);
+      const detected = [];
+      for (const pk of rawPeaks) {
+        let tooClose = false;
+        for (const existing of detected) {
+          if (Math.hypot(pk.x - existing.x, pk.y - existing.y) < 14) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (!tooClose) {
+          detected.push(pk);
+          if (detected.length >= 12) break;
+        }
+      }
+      state.ar.detectedStars = detected;
+
+      // Match detected visual stars/planets against projected above-horizon bright catalog objects (Planets/Moon + stars Vmag <= 3.8)
+      const cx = viewW * 0.5;
+      const cy = viewH * 0.5;
+      const scalePxPerDeg = Math.min(viewW, viewH) / state.pointing.fov;
+      const maxMatchPx = 11.0 * scalePxPerDeg;
+
+      const catalogCandidates = [];
+      for (const obj of state.livePositions) {
+        if (!obj.aboveHorizon) continue;
+        const isBrightStar = obj.objectType === "star" && typeof obj.vmag === "number" && obj.vmag <= 3.8;
+        const isBrightPlanet = obj.objectType === "planet" && obj.name !== "THE SUN (SOL)";
+        if (!isBrightStar && !isBrightPlanet) continue;
+        const sp = projectSkyAzEl(obj.azDeg, obj.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
+        if (!sp.visible || sp.x < 12 || sp.x > viewW - 12 || sp.y < 12 || sp.y > viewH - 12) continue;
+        catalogCandidates.push({ obj, sx: sp.x, sy: sp.y, isPlanet: isBrightPlanet });
+      }
+
+      // Build candidate (dx, dy) shift pairs from visual blobs to catalog positions
+      const pairVectors = [];
+      for (let i = 0; i < detected.length; i++) {
+        const d = detected[i];
+        for (let j = 0; j < catalogCandidates.length; j++) {
+          const c = catalogCandidates[j];
+          const dx = c.sx - d.x;
+          const dy = c.sy - d.y;
+          const distPx = Math.hypot(dx, dy);
+          if (distPx <= maxMatchPx) {
+            pairVectors.push({ detIdx: i, catIdx: j, dx, dy, distPx, d, c });
+          }
+        }
+      }
+
+      // Find largest consensus translation cluster (multi-star pattern lock)
+      let bestCluster = [];
+      const consensusTolPx = Math.max(10, 1.5 * scalePxPerDeg);
+      for (let i = 0; i < pairVectors.length; i++) {
+        const seed = pairVectors[i];
+        const cluster = [];
+        const usedDet = new Set();
+        const usedCat = new Set();
+        for (let j = 0; j < pairVectors.length; j++) {
+          const pv = pairVectors[j];
+          if (usedDet.has(pv.detIdx) || usedCat.has(pv.catIdx)) continue;
+          if (Math.hypot(pv.dx - seed.dx, pv.dy - seed.dy) <= consensusTolPx) {
+            cluster.push(pv);
+            usedDet.add(pv.detIdx);
+            usedCat.add(pv.catIdx);
+          }
+        }
+        if (cluster.length > bestCluster.length) {
+          bestCluster = cluster;
+        }
+      }
+
+      // Single bright-object fallback if only 1 clear planet/Moon/1st-mag star matches unambiguously
+      if (bestCluster.length < 2 && pairVectors.length > 0) {
+        const brightSingles = pairVectors
+          .filter((pv) => pv.c.isPlanet || (typeof pv.c.obj.vmag === "number" && pv.c.obj.vmag <= 1.8))
+          .sort((a, b) => a.distPx - b.distPx);
+        if (brightSingles.length === 1 || (brightSingles.length > 1 && brightSingles[0].distPx * 1.9 < brightSingles[1].distPx)) {
+          bestCluster = [brightSingles[0]];
+        }
+      }
+
+      state.ar.matchedPairs = bestCluster;
+      state.ar.matchedCount = bestCluster.length;
+
+      if (bestCluster.length > 0 && movedDeg < 0.45 && state.pointing.compassActive) {
+        // Compute median screen shift (dx, dy) and convert to (dAz, dEl) trim nudge
+        const dxs = bestCluster.map((p) => p.dx).sort((a, b) => a - b);
+        const dys = bestCluster.map((p) => p.dy).sort((a, b) => a - b);
+        const medDx = dxs[Math.floor(dxs.length / 2)];
+        const medDy = dys[Math.floor(dys.length / 2)];
+
+        const cosEl = Math.max(0.25, Math.cos(state.pointing.el * DEG2RAD));
+        // If catalog label is to the right of visual star (medDx > 0), decrease pointing az slightly (or shift trim) so label moves onto visual star
+        const errAzDeg = -(medDx / scalePxPerDeg) / cosEl;
+        const errElDeg = (medDy / scalePxPerDeg);
+        const gain = bestCluster.length >= 2 ? 0.24 : 0.16;
+
+        if (Math.abs(errAzDeg) < 12 && Math.abs(errElDeg) < 12) {
+          state.pointing.userAzTrimDeg = Math.max(-22, Math.min(22, Number((state.pointing.userAzTrimDeg + errAzDeg * gain).toFixed(2))));
+          state.pointing.userElTrimDeg = Math.max(-22, Math.min(22, Number((state.pointing.userElTrimDeg + errElDeg * gain).toFixed(2))));
+          updateCompassCalibrationUi();
+        }
+        state.ar.visualStatus = `Locked ${bestCluster.length}`;
+      } else {
+        state.ar.visualStatus = detected.length > 0 ? `${detected.length} pts` : "Dark/Wait";
+      }
+
+      state.ar.visionDurationMs = Math.max(4, Math.min(120, performance.now() - tStart));
+      updateArCameraUi();
     }
 
     function stopArCamera(silent = false) {
@@ -4320,6 +4635,10 @@
       state.ar.active = false;
       state.ar.width = 0;
       state.ar.height = 0;
+      state.ar.detectedStars = [];
+      state.ar.matchedPairs = [];
+      state.ar.matchedCount = 0;
+      resetArVisionStack();
       updateArCameraUi();
       if (!silent) {
         showToast("AR Live Sky Camera disabled.");
@@ -4336,6 +4655,7 @@
       if (state.viewMode === "globe") {
         setViewMode("sky");
       }
+      // Request 15-30Hz hi-res rear camera so iOS can use longer low-light exposures for fainter stars
       const constraintsList = [
         {
           audio: false,
@@ -4343,14 +4663,14 @@
             facingMode: { ideal: "environment" },
             width: { ideal: 1920 },
             height: { ideal: 1080 },
-            frameRate: { ideal: 30, max: 30 }
+            frameRate: { ideal: 15, max: 30 }
           }
         },
         {
           audio: false,
           video: {
             facingMode: "environment",
-            frameRate: { ideal: 30 }
+            frameRate: { ideal: 15, max: 30 }
           }
         },
         { audio: false, video: true }
@@ -5397,6 +5717,35 @@
       ctx.arc(cx, cy, cursorRadiusPx, 0, Math.PI * 2);
       ctx.stroke();
 
+      // Draw Visual Star Alignment brackets around detected real-sky point sources in AR mode
+      if (state.ar.active && state.ar.visualTrackEnabled && state.ar.detectedStars.length > 0) {
+        ctx.save();
+        for (const det of state.ar.detectedStars) {
+          const matched = state.ar.matchedPairs.find((mp) => mp.d === det);
+          ctx.strokeStyle = matched ? "rgba(52, 211, 153, 0.9)" : "rgba(56, 189, 248, 0.45)";
+          ctx.lineWidth = matched ? 1.4 : 1.0;
+          const r = matched ? 8 : 6;
+          const dx = x0 + det.x;
+          const dy = y0 + det.y;
+          ctx.beginPath();
+          ctx.moveTo(dx - r, dy - r + 3); ctx.lineTo(dx - r, dy - r); ctx.lineTo(dx - r + 3, dy - r);
+          ctx.moveTo(dx + r - 3, dy - r); ctx.lineTo(dx + r, dy - r); ctx.lineTo(dx + r, dy - r + 3);
+          ctx.moveTo(dx - r, dy + r - 3); ctx.lineTo(dx - r, dy + r); ctx.lineTo(dx - r + 3, dy + r);
+          ctx.moveTo(dx + r - 3, dy + r); ctx.lineTo(dx + r, dy + r); ctx.lineTo(dx + r, dy + r - 3);
+          ctx.stroke();
+          if (matched && matched.distPx > 6) {
+            ctx.setLineDash([2, 2]);
+            ctx.strokeStyle = "rgba(52, 211, 153, 0.65)";
+            ctx.beginPath();
+            ctx.moveTo(dx, dy);
+            ctx.lineTo(x0 + matched.c.sx, y0 + matched.c.sy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
+        ctx.restore();
+      }
+
       // Inner precision reticle brackets
       ctx.beginPath();
       ctx.moveTo(cx - cursorRadiusPx - 6, cy);
@@ -6055,6 +6404,10 @@
         canvas.width = targetW;
         canvas.height = targetH;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      if (state.ar.active && state.viewMode !== "globe") {
+        processArVisualStarTracking(nowPerfMs, w, h);
       }
 
       if (state.viewMode === "sky") {
