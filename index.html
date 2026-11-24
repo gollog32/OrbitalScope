@@ -272,7 +272,12 @@
     <!-- 1. SKY DISPLAY / 3D GLOBE VIEWPORT (Fills available height dynamically) -->
     <div class="hud-glass flex-1 min-h-0 rounded-2xl overflow-hidden border border-cyan-500/30 shadow-2xl flex flex-col relative">
       <div id="viewportContainer" class="relative flex-1 min-h-0 w-full h-full bg-[#03060c] select-none touch-none overflow-hidden" style="min-height: 160px; flex: 1 1 0%;">
-        <canvas id="orbitalCanvas" class="absolute inset-0 w-full h-full block cursor-crosshair" style="width: 100%; height: 100%; display: block;"></canvas>
+        <video id="arCameraVideo" autoplay playsinline muted class="hidden absolute inset-0 w-full h-full object-cover pointer-events-none" style="transform-origin: center center;"></video>
+        <canvas id="orbitalCanvas" class="absolute inset-0 w-full h-full block cursor-crosshair z-10" style="width: 100%; height: 100%; display: block;"></canvas>
+        <div id="arStatusPill" class="hidden absolute top-2 left-2 z-20 px-2.5 py-1 rounded-full bg-slate-950/80 backdrop-blur-md border border-emerald-400/60 font-mono-tech text-[10px] text-emerald-300 flex items-center gap-1.5 pointer-events-none shadow-lg">
+          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="arStatusText">AR LIVE 30Hz</span>
+        </div>
         <button id="iosAutoStartSensorOverlay" type="button" onclick="unlockSensorFromStartupOverlay()" class="hidden absolute inset-0 z-20 w-full h-full bg-slate-950/55 backdrop-blur-sm flex flex-col items-center justify-center gap-2 p-4 text-center cursor-pointer">
           <span class="px-4 py-2.5 rounded-2xl bg-cyan-500 text-slate-950 font-mono-tech font-bold text-xs sm:text-sm shadow-lg flex items-center gap-2">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
@@ -630,6 +635,13 @@
           <label class="flex items-center gap-1.5 cursor-pointer bg-slate-950/70 px-2.5 py-1.5 rounded-xl border border-slate-800">
             <input id="chkShowSwarm" type="checkbox" onchange="toggleDisplayOption('swarm', this.checked)" class="rounded text-cyan-400 focus:ring-0" />
             <span class="text-slate-400">32k Swarm Layer</span>
+          </label>
+          <label class="col-span-2 flex items-center justify-between gap-2 cursor-pointer bg-emerald-950/40 px-2.5 py-2 rounded-xl border border-emerald-500/40">
+            <span class="flex items-center gap-2">
+              <input id="chkArCamera" type="checkbox" onchange="toggleArCameraMode(this.checked)" class="rounded text-emerald-400 focus:ring-0" />
+              <span class="text-emerald-200 font-semibold">AR Live Sky Camera (Hi-Res 30Hz)</span>
+            </span>
+            <span id="arMenuBadge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">OFF</span>
           </label>
           <label class="col-span-2 flex items-center gap-2 cursor-pointer bg-cyan-950/40 px-2.5 py-2 rounded-xl border border-cyan-500/30">
             <input id="chkShowGimbalBox" type="checkbox" onchange="toggleDisplayOption('gimbalbox', this.checked)" class="rounded text-cyan-400 focus:ring-0" />
@@ -2733,6 +2745,15 @@
         showStarlink: false,
         showGimbalBox: false
       },
+      ar: {
+        active: false,
+        stream: null,
+        baseFovDeg: 65.0,
+        width: 0,
+        height: 0,
+        fps: 30,
+        lastRenderPerfMs: 0
+      },
       livePositions: [],
       swarmPositions: [],
       cursorTarget: null,
@@ -4163,6 +4184,9 @@
     // =========================================================================
     function setViewMode(mode) {
       state.viewMode = mode;
+      if (mode === "globe" && state.ar.active) {
+        stopArCamera(true);
+      }
       const modes = ["sky", "globe", "split"];
       for (const m of modes) {
         const btn = document.getElementById(
@@ -4244,6 +4268,149 @@
       state.time.speedMultiplier = 1;
       document.getElementById("selectTimeWarp").value = "1";
       showToast("Synchronized clock to real-time UTC.");
+    }
+
+    function syncArVideoZoom() {
+      const vid = document.getElementById("arCameraVideo");
+      if (!vid) return;
+      if (!state.ar.active) {
+        vid.style.transform = "";
+        return;
+      }
+      const zoomScale = Math.max(1.0, Math.min(4.5, (state.ar.baseFovDeg || 65.0) / Math.max(15.0, state.pointing.fov)));
+      vid.style.transform = `scale(${zoomScale.toFixed(3)})`;
+    }
+
+    function updateArCameraUi() {
+      const chk = document.getElementById("chkArCamera");
+      const badge = document.getElementById("arMenuBadge");
+      const pill = document.getElementById("arStatusPill");
+      const text = document.getElementById("arStatusText");
+      if (chk) chk.checked = state.ar.active;
+      if (badge) {
+        badge.textContent = state.ar.active ? "ON" : "OFF";
+        badge.className = state.ar.active
+          ? "text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/50"
+          : "text-[9px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700";
+      }
+      if (pill) {
+        if (state.ar.active) pill.classList.remove("hidden");
+        else pill.classList.add("hidden");
+      }
+      if (text && state.ar.active) {
+        const resLabel = state.ar.width && state.ar.height ? `${state.ar.width}x${state.ar.height}` : "HD";
+        text.textContent = `AR LIVE ${state.ar.fps || 30}Hz \u00b7 ${resLabel}`;
+      }
+    }
+
+    function stopArCamera(silent = false) {
+      if (state.ar.stream) {
+        try {
+          state.ar.stream.getTracks().forEach((t) => t.stop());
+        } catch (e) {}
+        state.ar.stream = null;
+      }
+      const vid = document.getElementById("arCameraVideo");
+      if (vid) {
+        vid.pause();
+        vid.srcObject = null;
+        vid.classList.add("hidden");
+        vid.style.transform = "";
+      }
+      state.ar.active = false;
+      state.ar.width = 0;
+      state.ar.height = 0;
+      updateArCameraUi();
+      if (!silent) {
+        showToast("AR Live Sky Camera disabled.");
+      }
+    }
+
+    async function startArCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        state.ar.active = false;
+        updateArCameraUi();
+        showToast("Camera API unavailable in this browser or context (requires HTTPS).");
+        return;
+      }
+      if (state.viewMode === "globe") {
+        setViewMode("sky");
+      }
+      const constraintsList = [
+        {
+          audio: false,
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+            frameRate: { ideal: 30, max: 30 }
+          }
+        },
+        {
+          audio: false,
+          video: {
+            facingMode: "environment",
+            frameRate: { ideal: 30 }
+          }
+        },
+        { audio: false, video: true }
+      ];
+
+      let stream = null;
+      let lastErr = null;
+      for (const c of constraintsList) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(c);
+          if (stream) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!stream) {
+        state.ar.active = false;
+        updateArCameraUi();
+        showToast("Camera permission denied or unavailable; staying in Sky Map mode.");
+        return;
+      }
+
+      stopArCamera(true);
+      state.ar.stream = stream;
+      state.ar.active = true;
+      state.ar.baseFovDeg = 65.0;
+      state.pointing.fov = 65.0;
+
+      const track = stream.getVideoTracks()[0];
+      if (track && typeof track.getSettings === "function") {
+        const settings = track.getSettings();
+        state.ar.width = settings.width || 1920;
+        state.ar.height = settings.height || 1080;
+        state.ar.fps = settings.frameRate ? Math.round(settings.frameRate) : 30;
+      }
+
+      const vid = document.getElementById("arCameraVideo");
+      if (vid) {
+        vid.srcObject = stream;
+        vid.classList.remove("hidden");
+        try {
+          await vid.play();
+        } catch (e) {}
+      }
+
+      if (!state.pointing.compassActive || !state.pointing.sensorEventsReceiving) {
+        requestAndAttachOrientationStream(false);
+      }
+      syncArVideoZoom();
+      updateArCameraUi();
+      showToast(`AR Sky Camera active (${state.ar.width || 1920}x${state.ar.height || 1080} @ ${state.ar.fps || 30}Hz). Labeling visible objects.`);
+    }
+
+    function toggleArCameraMode(checked) {
+      if (checked) {
+        startArCamera();
+      } else {
+        stopArCamera(false);
+      }
     }
 
     function toggleDisplayOption(type, checked) {
@@ -4634,6 +4801,9 @@
       let minAngle = Infinity;
 
       for (const sat of candidates) {
+        if (state.ar.active && state.viewMode !== "globe" && !sat.aboveHorizon && state.guideTargetNorad !== sat.noradId) {
+          continue;
+        }
         if (state.viewMode !== "globe" && sat.isBulkSatellite && !sat.aboveHorizon && state.pointing.el >= -5 && state.guideTargetNorad !== sat.noradId) {
           continue;
         }
@@ -4828,13 +4998,19 @@
       ctx.rect(x0, y0, w, h);
       ctx.clip();
 
-      // Deep space radial background gradient
-      const bgGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(w, h) * 0.75);
-      bgGrad.addColorStop(0, "#09152b");
-      bgGrad.addColorStop(0.6, "#050b18");
-      bgGrad.addColorStop(1, "#020409");
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(x0, y0, w, h);
+      if (state.ar.active) {
+        // Transparent canvas over live rear camera video stream
+        ctx.clearRect(x0, y0, w, h);
+        syncArVideoZoom();
+      } else {
+        // Deep space radial background gradient
+        const bgGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(w, h) * 0.75);
+        bgGrad.addColorStop(0, "#09152b");
+        bgGrad.addColorStop(0.6, "#050b18");
+        bgGrad.addColorStop(1, "#020409");
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(x0, y0, w, h);
+      }
 
       // Elevation rings (-30, 0 Horizon, +30, +60)
       const elRings = [-30, 0, 30, 60];
@@ -4989,6 +5165,9 @@
 
       // Draw Verified Satellites (prioritizing Guide Target, Cursor Target, and Primary objects first for label placement)
       const visibleCatalog = getFilteredCatalogSatellites().filter((sat) => {
+        if (state.ar.active && !sat.aboveHorizon && state.guideTargetNorad !== sat.noradId) {
+          return false;
+        }
         if (sat.isBulkSatellite && !sat.aboveHorizon && state.guideTargetNorad !== sat.noradId && (!state.cursorTarget || state.cursorTarget.noradId !== sat.noradId) && !state.filters.query) {
           return false;
         }
@@ -5190,13 +5369,20 @@
         if (chosen) {
           placedBoxes.push(chosen.box);
           ctx.fillStyle = isGuideHit
-            ? "rgba(120, 53, 15, 0.88)"
+            ? "rgba(120, 53, 15, 0.92)"
             : isCursorHit
-            ? "rgba(8, 51, 68, 0.88)"
+            ? "rgba(8, 51, 68, 0.92)"
+            : state.ar.active
+            ? "rgba(2, 6, 23, 0.84)"
             : "rgba(15, 23, 42, 0.78)";
           ctx.beginPath();
           ctx.roundRect(chosen.box.x1, chosen.box.y1, chosen.box.x2 - chosen.box.x1, chosen.box.y2 - chosen.box.y1, 4);
           ctx.fill();
+          if (state.ar.active) {
+            ctx.strokeStyle = isGuideHit ? "rgba(251, 191, 36, 0.85)" : isCursorHit ? "rgba(34, 211, 238, 0.9)" : "rgba(148, 163, 184, 0.45)";
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+          }
 
           ctx.fillStyle = isGuideHit ? "#fde68a" : isCursorHit ? "#ffffff" : sat.aboveHorizon ? "#e2e8f0" : "#94a3b8";
           ctx.textAlign = "left";
@@ -5790,6 +5976,13 @@
     let animFrameId = null;
     let bulkPropCursor = 0;
     function tickFrame(nowPerfMs) {
+      if (state.ar.active && (nowPerfMs - (state.ar.lastRenderPerfMs || 0)) < 32) {
+        animFrameId = requestAnimationFrame(tickFrame);
+        return;
+      }
+      if (state.ar.active) {
+        state.ar.lastRenderPerfMs = nowPerfMs;
+      }
       const dtRealMs = Math.min(100, Math.max(0, nowPerfMs - state.time.lastFramePerfMs));
       state.time.lastFramePerfMs = nowPerfMs;
       state.time.simTimeMs += dtRealMs * state.time.speedMultiplier;
