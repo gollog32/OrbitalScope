@@ -643,11 +643,27 @@
           </label>
           <label class="col-span-2 flex items-center justify-between gap-2 cursor-pointer bg-emerald-950/40 px-2.5 py-2 rounded-xl border border-emerald-500/40">
             <span class="flex items-center gap-2">
-              <input id="chkArCamera" type="checkbox" onchange="toggleArCameraMode(this.checked)" class="rounded text-emerald-400 focus:ring-0" />
-              <span class="text-emerald-200 font-semibold">AR Sky Camera + Visual Star Align</span>
+              <input id="chkArCamera" type="checkbox" checked onchange="toggleArCameraMode(this.checked)" class="rounded text-emerald-400 focus:ring-0" />
+              <span class="text-emerald-200 font-semibold">AR Mode (Live Sky Camera)</span>
             </span>
-            <span id="arMenuBadge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">OFF</span>
+            <span id="arMenuBadge" class="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/50">ON</span>
           </label>
+          <div id="arSubOptionsContainer" class="col-span-2 pl-3 flex flex-col gap-1.5 border-l-2 border-emerald-500/40">
+            <label class="flex items-center justify-between gap-2 cursor-pointer bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-cyan-500/35">
+              <span class="flex items-center gap-2">
+                <input id="chkArStarTracker" type="checkbox" checked onchange="setArStarTrackerEnabled(this.checked)" class="rounded text-cyan-400 focus:ring-0" />
+                <span class="text-cyan-200">Star Tracker (Visual Align)</span>
+              </span>
+              <span class="text-[9px] text-cyan-400">AR</span>
+            </label>
+            <label class="flex items-center justify-between gap-2 cursor-pointer bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-emerald-500/35">
+              <span class="flex items-center gap-2">
+                <input id="chkArLabelVisible" type="checkbox" checked onchange="setArLabelVisibleOnly(this.checked)" class="rounded text-emerald-400 focus:ring-0" />
+                <span class="text-emerald-200">Label Visible Objects (Camera)</span>
+              </span>
+              <span class="text-[9px] text-emerald-400">AR</span>
+            </label>
+          </div>
           <label class="col-span-2 flex items-center gap-2 cursor-pointer bg-cyan-950/40 px-2.5 py-2 rounded-xl border border-cyan-500/30">
             <input id="chkShowGimbalBox" type="checkbox" onchange="toggleDisplayOption('gimbalbox', this.checked)" class="rounded text-cyan-400 focus:ring-0" />
             <span class="text-cyan-200 font-semibold">Show Smartphone Compass &amp; Attitude Gimbal Box</span>
@@ -2751,6 +2767,7 @@
         showGimbalBox: false
       },
       ar: {
+        desired: true,
         active: false,
         stream: null,
         baseFovDeg: 65.0,
@@ -2759,6 +2776,7 @@
         fps: 15,
         lastRenderPerfMs: 0,
         visualTrackEnabled: true,
+        labelVisibleOnly: true,
         lastVisionPerfMs: 0,
         visionHz: 0,
         visionDurationMs: 12,
@@ -2768,6 +2786,7 @@
         lastElForStack: 0,
         detectedStars: [],
         matchedPairs: [],
+        visibleLabeledObjects: [],
         matchedCount: 0,
         visualStatus: "Scanning"
       },
@@ -3645,6 +3664,9 @@
     function unlockSensorFromStartupOverlay() {
       hideIosSensorOverlay();
       requestAndAttachOrientationStream(true);
+      if (state.ar.desired && !state.ar.active) {
+        startArCamera(true);
+      }
     }
 
     function updateRealignMagButtonLabel(passIndex, totalPasses) {
@@ -4309,30 +4331,63 @@
       state.ar.stackFrames = 0;
     }
 
-    function toggleArVisualTracking() {
-      state.ar.visualTrackEnabled = !state.ar.visualTrackEnabled;
-      resetArVisionStack();
-      state.ar.detectedStars = [];
+    function setArStarTrackerEnabled(enabled, silent = false) {
+      state.ar.visualTrackEnabled = Boolean(enabled) && state.ar.desired;
+      if (!state.ar.visualTrackEnabled && !state.ar.labelVisibleOnly) {
+        resetArVisionStack();
+        state.ar.detectedStars = [];
+      }
       state.ar.matchedPairs = [];
       state.ar.matchedCount = 0;
       state.ar.visualStatus = state.ar.visualTrackEnabled ? "Scanning" : "Off";
       updateArCameraUi();
-      showToast(state.ar.visualTrackEnabled
-        ? "Visual Star Alignment ON (4-frame low-light stacking at max usable rate)."
-        : "Visual Star Alignment paused (using Compass/Gyro only).");
+      if (!silent) {
+        showToast(state.ar.visualTrackEnabled
+          ? "Star Tracker ON (4-frame low-light visual alignment)."
+          : "Star Tracker OFF (Compass/Gyro alignment only).");
+      }
+    }
+
+    function setArLabelVisibleOnly(enabled, silent = false) {
+      state.ar.labelVisibleOnly = Boolean(enabled) && state.ar.desired;
+      if (!state.ar.labelVisibleOnly) {
+        state.ar.visibleLabeledObjects = [];
+      }
+      updateArCameraUi();
+      if (!silent) {
+        showToast(state.ar.labelVisibleOnly
+          ? "Label Visible Objects ON: labeling only camera-detected objects."
+          : "Label Visible Objects OFF: showing full database dots on AR overlay.");
+      }
+    }
+
+    function toggleArVisualTracking() {
+      setArStarTrackerEnabled(!state.ar.visualTrackEnabled, false);
     }
 
     function updateArCameraUi() {
       const chk = document.getElementById("chkArCamera");
+      const subBox = document.getElementById("arSubOptionsContainer");
+      const chkTrack = document.getElementById("chkArStarTracker");
+      const chkLabel = document.getElementById("chkArLabelVisible");
       const badge = document.getElementById("arMenuBadge");
       const pill = document.getElementById("arStatusPill");
       const text = document.getElementById("arStatusText");
       const visBtn = document.getElementById("btnToggleArVisualTrack");
       const visDot = document.getElementById("arVisDot");
-      if (chk) chk.checked = state.ar.active;
+
+      const arSelected = Boolean(state.ar.desired);
+      if (chk) chk.checked = arSelected;
+      if (subBox) {
+        if (arSelected) subBox.classList.remove("hidden");
+        else subBox.classList.add("hidden");
+      }
+      if (chkTrack) chkTrack.checked = arSelected && state.ar.visualTrackEnabled;
+      if (chkLabel) chkLabel.checked = arSelected && state.ar.labelVisibleOnly;
+
       if (badge) {
-        badge.textContent = state.ar.active ? "ON" : "OFF";
-        badge.className = state.ar.active
+        badge.textContent = state.ar.active ? "LIVE" : arSelected ? "ON" : "OFF";
+        badge.className = arSelected
           ? "text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/50"
           : "text-[9px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700";
       }
@@ -4341,29 +4396,33 @@
         else pill.classList.add("hidden");
       }
       if (visBtn) {
-        visBtn.textContent = state.ar.visualTrackEnabled ? "Vis Align: ON" : "Vis Align: OFF";
+        visBtn.textContent = state.ar.visualTrackEnabled ? "Star Track: ON" : "Star Track: OFF";
         visBtn.className = state.ar.visualTrackEnabled
           ? "px-2 py-1 rounded-full bg-cyan-950/85 hover:bg-cyan-900/90 backdrop-blur-md border border-cyan-400/60 font-mono-tech text-[10px] font-semibold text-cyan-200 transition shadow"
           : "px-2 py-1 rounded-full bg-slate-900/85 hover:bg-slate-800 backdrop-blur-md border border-slate-600/70 font-mono-tech text-[10px] font-semibold text-slate-400 transition shadow";
       }
       if (visDot) {
-        visDot.className = state.ar.matchedCount > 0
+        const hasAnyLock = state.ar.matchedCount > 0 || state.ar.visibleLabeledObjects.length > 0;
+        visDot.className = hasAnyLock
           ? "w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"
           : "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
       }
       if (text && state.ar.active) {
-        if (!state.ar.visualTrackEnabled) {
+        const hz = state.ar.visionHz || state.ar.fps || 15;
+        if (state.ar.labelVisibleOnly) {
+          text.textContent = `AR ${hz}Hz \u00b7 ${state.ar.visibleLabeledObjects.length} Visible`;
+        } else if (!state.ar.visualTrackEnabled) {
           text.textContent = `AR ${state.ar.fps || 15}Hz \u00b7 Manual`;
         } else if (state.ar.matchedCount > 0) {
-          text.textContent = `AR ${state.ar.visionHz || state.ar.fps || 15}Hz \u00b7 VIS LOCK (${state.ar.matchedCount})`;
+          text.textContent = `AR ${hz}Hz \u00b7 VIS LOCK (${state.ar.matchedCount})`;
         } else {
-          text.textContent = `AR ${state.ar.visionHz || state.ar.fps || 15}Hz \u00b7 Stack ${state.ar.stackFrames}/${state.ar.stackMax} \u00b7 ${state.ar.visualStatus}`;
+          text.textContent = `AR ${hz}Hz \u00b7 Stack ${state.ar.stackFrames}/${state.ar.stackMax} \u00b7 ${state.ar.visualStatus}`;
         }
       }
     }
 
     function processArVisualStarTracking(nowPerfMs, viewW, viewH) {
-      if (!state.ar.active || !state.ar.visualTrackEnabled) return;
+      if (!state.ar.active || (!state.ar.visualTrackEnabled && !state.ar.labelVisibleOnly)) return;
       const vid = document.getElementById("arCameraVideo");
       if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
 
@@ -4437,9 +4496,11 @@
       let sumLumaSq = 0;
       for (let idx = 0, p = 0; idx < totalPx; idx++, p += 4) {
         const luma = 0.299 * imgData[p] + 0.587 * imgData[p + 1] + 0.114 * imgData[p + 2];
-        const val = arStackAccum[idx] * decay + luma * addWeight;
-        arStackAccum[idx] = val;
-        const normVal = state.ar.stackFrames >= state.ar.stackMax ? val : (val / nextCount);
+        const stacked = arStackAccum[idx] * decay + luma * addWeight;
+        // Blend max-hold floor for bright moving objects (ISS, Starlink, sunlit LEO satellites) so they are detected instantly without lag
+        const val = state.ar.stackFrames >= state.ar.stackMax ? Math.max(stacked, luma * 0.90) : stacked;
+        arStackAccum[idx] = stacked;
+        const normVal = state.ar.stackFrames >= state.ar.stackMax ? val : (stacked / nextCount);
         sumLuma += normVal;
         sumLumaSq += normVal * normVal;
       }
@@ -4519,7 +4580,7 @@
         }
         if (!tooClose) {
           detected.push(pk);
-          if (detected.length >= 12) break;
+          if (detected.length >= 24) break;
         }
       }
       state.ar.detectedStars = detected;
@@ -4588,20 +4649,22 @@
         }
       }
 
-      state.ar.matchedPairs = bestCluster;
-      state.ar.matchedCount = bestCluster.length;
+      state.ar.matchedPairs = state.ar.visualTrackEnabled ? bestCluster : [];
+      state.ar.matchedCount = state.ar.visualTrackEnabled ? bestCluster.length : 0;
 
-      if (bestCluster.length > 0 && movedDeg < 0.45 && state.pointing.compassActive) {
-        // Compute median screen shift (dx, dy) and convert to (dAz, dEl) trim nudge
+      let shiftDx = 0;
+      let shiftDy = 0;
+      if (bestCluster.length > 0) {
         const dxs = bestCluster.map((p) => p.dx).sort((a, b) => a - b);
         const dys = bestCluster.map((p) => p.dy).sort((a, b) => a - b);
-        const medDx = dxs[Math.floor(dxs.length / 2)];
-        const medDy = dys[Math.floor(dys.length / 2)];
+        shiftDx = dxs[Math.floor(dxs.length / 2)];
+        shiftDy = dys[Math.floor(dys.length / 2)];
+      }
 
+      if (state.ar.visualTrackEnabled && bestCluster.length > 0 && movedDeg < 0.45 && state.pointing.compassActive) {
         const cosEl = Math.max(0.25, Math.cos(state.pointing.el * DEG2RAD));
-        // If catalog label is to the right of visual star (medDx > 0), decrease pointing az slightly (or shift trim) so label moves onto visual star
-        const errAzDeg = -(medDx / scalePxPerDeg) / cosEl;
-        const errElDeg = (medDy / scalePxPerDeg);
+        const errAzDeg = -(shiftDx / scalePxPerDeg) / cosEl;
+        const errElDeg = (shiftDy / scalePxPerDeg);
         const gain = bestCluster.length >= 2 ? 0.24 : 0.16;
 
         if (Math.abs(errAzDeg) < 12 && Math.abs(errElDeg) < 12) {
@@ -4614,11 +4677,72 @@
         state.ar.visualStatus = detected.length > 0 ? `${detected.length} pts` : "Dark/Wait";
       }
 
+      // Identify camera-detected visible objects against ALL above-horizon stars, planets, ISS, Starlink, and other satellites
+      if (state.ar.labelVisibleOnly) {
+        const allVisibleDb = [];
+        for (let i = 0; i < state.livePositions.length; i++) {
+          const obj = state.livePositions[i];
+          if (!obj.aboveHorizon) continue;
+          // Exclude dark/invisible black holes and distant deep-space probes unless explicitly searched as guideTarget
+          if ((obj.objectType === "blackhole" || obj.objectType === "deepspace") && state.guideTargetNorad !== obj.noradId) {
+            continue;
+          }
+          const sp = projectSkyAzEl(obj.azDeg, obj.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
+          if (!sp.visible || sp.x < -20 || sp.x > viewW + 20 || sp.y < -20 || sp.y > viewH + 20) continue;
+          allVisibleDb.push({ obj, sx: sp.x - shiftDx, sy: sp.y - shiftDy, rawSx: sp.x, rawSy: sp.y });
+        }
+
+        const labelRadiusPx = 7.5 * scalePxPerDeg;
+        const satMatchRadiusPx = 5.5 * scalePxPerDeg;
+        const usedNorads = new Set();
+        const labeledList = [];
+        for (const det of detected) {
+          let bestItem = null;
+          let bestScore = Infinity;
+          for (const cand of allVisibleDb) {
+            if (usedNorads.has(cand.obj.noradId)) continue;
+            const dPx = Math.hypot(cand.sx - det.x, cand.sy - det.y);
+            const isSat = !cand.obj.isCelestial;
+            const maxR = isSat ? satMatchRadiusPx : labelRadiusPx;
+            if (dPx > maxR) continue;
+            // Score by pixel proximity + expected naked-eye visibility (Planets, ISS/Space Stations, Bright Stars, Starlink/LEO Sats)
+            let visPenalty = 8;
+            if (cand.obj.objectType === "planet") {
+              visPenalty = -18;
+            } else if (isSat) {
+              const isStation = cand.obj.category === "Space Stations" || cand.obj.name.includes("ISS") || cand.obj.name.includes("CSS") || cand.obj.name.includes("TIANGONG") || cand.obj.name.includes("HST");
+              const isStarlink = cand.obj.constellation === "Starlink" || cand.obj.name.includes("STARLINK");
+              visPenalty = isStation ? -14 : isStarlink ? 5 : (cand.obj.altKm && cand.obj.altKm < 1500 ? 7 : 14);
+            } else if (typeof cand.obj.vmag === "number") {
+              visPenalty = cand.obj.vmag * 4.5;
+            }
+            const score = dPx + visPenalty;
+            if (score < bestScore) {
+              bestScore = score;
+              bestItem = cand;
+            }
+          }
+          if (bestItem) {
+            usedNorads.add(bestItem.obj.noradId);
+            labeledList.push({
+              det,
+              obj: bestItem.obj,
+              x: det.x,
+              y: det.y,
+              snr: det.snr
+            });
+          }
+        }
+        state.ar.visibleLabeledObjects = labeledList;
+      } else {
+        state.ar.visibleLabeledObjects = [];
+      }
+
       state.ar.visionDurationMs = Math.max(4, Math.min(120, performance.now() - tStart));
       updateArCameraUi();
     }
 
-    function stopArCamera(silent = false) {
+    function stopArCamera(silent = false, preserveSubOptions = false) {
       if (state.ar.stream) {
         try {
           state.ar.stream.getTracks().forEach((t) => t.stop());
@@ -4637,19 +4761,29 @@
       state.ar.height = 0;
       state.ar.detectedStars = [];
       state.ar.matchedPairs = [];
+      state.ar.visibleLabeledObjects = [];
       state.ar.matchedCount = 0;
+      if (!preserveSubOptions) {
+        state.ar.desired = false;
+        state.ar.visualTrackEnabled = false;
+        state.ar.labelVisibleOnly = false;
+      }
       resetArVisionStack();
       updateArCameraUi();
       if (!silent) {
-        showToast("AR Live Sky Camera disabled.");
+        showToast("AR Mode off (Star Tracker and Label Visible Objects deselected).");
       }
     }
 
-    async function startArCamera() {
+    async function startArCamera(silentFail = false) {
+      state.ar.desired = true;
+      updateArCameraUi();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         state.ar.active = false;
         updateArCameraUi();
-        showToast("Camera API unavailable in this browser or context (requires HTTPS).");
+        if (!silentFail) {
+          showToast("Camera API unavailable in this browser or context (requires HTTPS).");
+        }
         return;
       }
       if (state.viewMode === "globe") {
@@ -4677,24 +4811,24 @@
       ];
 
       let stream = null;
-      let lastErr = null;
       for (const c of constraintsList) {
         try {
           stream = await navigator.mediaDevices.getUserMedia(c);
           if (stream) break;
-        } catch (err) {
-          lastErr = err;
-        }
+        } catch (err) {}
       }
 
       if (!stream) {
         state.ar.active = false;
         updateArCameraUi();
-        showToast("Camera permission denied or unavailable; staying in Sky Map mode.");
+        if (!silentFail) {
+          showToast("Camera permission denied or unavailable; staying in Sky Map mode.");
+        }
         return;
       }
 
-      stopArCamera(true);
+      stopArCamera(true, true);
+      state.ar.desired = true;
       state.ar.stream = stream;
       state.ar.active = true;
       state.ar.baseFovDeg = 65.0;
@@ -4705,7 +4839,7 @@
         const settings = track.getSettings();
         state.ar.width = settings.width || 1920;
         state.ar.height = settings.height || 1080;
-        state.ar.fps = settings.frameRate ? Math.round(settings.frameRate) : 30;
+        state.ar.fps = settings.frameRate ? Math.round(settings.frameRate) : 15;
       }
 
       const vid = document.getElementById("arCameraVideo");
@@ -4722,14 +4856,20 @@
       }
       syncArVideoZoom();
       updateArCameraUi();
-      showToast(`AR Sky Camera active (${state.ar.width || 1920}x${state.ar.height || 1080} @ ${state.ar.fps || 30}Hz). Labeling visible objects.`);
+      if (!silentFail) {
+        showToast(`AR Mode active (${state.ar.width || 1920}x${state.ar.height || 1080} @ ${state.ar.fps || 15}Hz).`);
+      }
     }
 
     function toggleArCameraMode(checked) {
       if (checked) {
-        startArCamera();
+        state.ar.desired = true;
+        state.ar.visualTrackEnabled = true;
+        state.ar.labelVisibleOnly = true;
+        updateArCameraUi();
+        startArCamera(false);
       } else {
-        stopArCamera(false);
+        stopArCamera(false, false);
       }
     }
 
@@ -5108,13 +5248,22 @@
     let lastListRenderMs = 0;
 
     function evaluateCenterCursorTarget() {
-      const candidates = [...getFilteredCatalogSatellites()];
-      if (state.filters.showSwarm) {
-        const swarmFiltered =
-          state.filters.swarmConstellation === "ALL"
-            ? state.swarmPositions.filter((n) => state.filters.showStarlink || n.constellation !== "Starlink")
-            : state.swarmPositions.filter((n) => n.constellation === state.filters.swarmConstellation);
-        candidates.push(...swarmFiltered);
+      let candidates;
+      if (state.ar.active && state.ar.labelVisibleOnly && state.viewMode !== "globe") {
+        candidates = state.ar.visibleLabeledObjects.map((item) => item.obj);
+        if (state.guideTargetNorad) {
+          const g = SAT_BY_NORAD.get(state.guideTargetNorad);
+          if (g && !candidates.includes(g)) candidates.push(g);
+        }
+      } else {
+        candidates = [...getFilteredCatalogSatellites()];
+        if (state.filters.showSwarm) {
+          const swarmFiltered =
+            state.filters.swarmConstellation === "ALL"
+              ? state.swarmPositions.filter((n) => state.filters.showStarlink || n.constellation !== "Starlink")
+              : state.swarmPositions.filter((n) => n.constellation === state.filters.swarmConstellation);
+          candidates.push(...swarmFiltered);
+        }
       }
 
       let bestSat = null;
@@ -5483,8 +5632,112 @@
         return !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
       }
 
-      // Draw Verified Satellites (prioritizing Guide Target, Cursor Target, and Primary objects first for label placement)
-      const visibleCatalog = getFilteredCatalogSatellites().filter((sat) => {
+      const isArVisibleLabelMode = state.ar.active && state.ar.labelVisibleOnly;
+      if (isArVisibleLabelMode) {
+        // AR Label Visible Objects Mode: draw ONLY camera-detected visible objects with non-overlapping labels & leader lines (no database dot clutter)
+        const visList = [...state.ar.visibleLabeledObjects].sort((a, b) => {
+          const aPri = (state.guideTargetNorad === a.obj.noradId ? 16 : 0) + (state.cursorTarget && state.cursorTarget.noradId === a.obj.noradId ? 8 : 0) + (a.obj.objectType === "planet" || !a.obj.isCelestial ? 4 : 0);
+          const bPri = (state.guideTargetNorad === b.obj.noradId ? 16 : 0) + (state.cursorTarget && state.cursorTarget.noradId === b.obj.noradId ? 8 : 0) + (b.obj.objectType === "planet" || !b.obj.isCelestial ? 4 : 0);
+          if (bPri !== aPri) return bPri - aPri;
+          return (b.snr || 0) - (a.snr || 0);
+        });
+
+        for (const item of visList) {
+          const sat = item.obj;
+          const px = x0 + item.x;
+          const py = y0 + item.y;
+          const isCursorHit = state.cursorTarget && state.cursorTarget.noradId === sat.noradId;
+          const isGuideHit = state.guideTargetNorad === sat.noradId;
+
+          // Subtle ring around the detected visible object on the camera image (enlarged slightly if highlighted in center circle)
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(px, py, isCursorHit || isGuideHit ? 7.5 : 4.5, 0, Math.PI * 2);
+          const isSatObj = !sat.isCelestial;
+          ctx.strokeStyle = isGuideHit ? "#fbbf24" : isCursorHit ? "#22d3ee" : isSatObj ? "rgba(56, 189, 248, 0.95)" : "rgba(52, 211, 153, 0.85)";
+          ctx.lineWidth = isCursorHit || isGuideHit ? 1.8 : 1.1;
+          ctx.stroke();
+          if (isCursorHit || isGuideHit) {
+            ctx.fillStyle = isGuideHit ? "rgba(251, 191, 36, 0.22)" : "rgba(34, 211, 238, 0.22)";
+            ctx.fill();
+          }
+
+          // Multi-ring non-overlapping label placement with leader line when offset
+          ctx.font = isCursorHit || isGuideHit ? "bold 11px 'JetBrains Mono', monospace" : "10px 'JetBrains Mono', monospace";
+          const textW = ctx.measureText(sat.name).width;
+          const textH = 14;
+          const candOffsets = [
+            { lx: px + 12, ly: py - 7 },
+            { lx: px - textW - 12, ly: py - 7 },
+            { lx: px - textW / 2, ly: py - 24 },
+            { lx: px - textW / 2, ly: py + 12 },
+            { lx: px + 24, ly: py - 26 },
+            { lx: px - textW - 24, ly: py - 26 },
+            { lx: px + 24, ly: py + 16 },
+            { lx: px - textW - 24, ly: py + 16 },
+            { lx: px + 44, ly: py - 40 },
+            { lx: px - textW - 44, ly: py - 40 },
+            { lx: px + 44, ly: py + 28 },
+            { lx: px - textW - 44, ly: py + 28 },
+            { lx: px - textW / 2, ly: py - 48 },
+            { lx: px - textW / 2, ly: py + 36 }
+          ];
+
+          let chosen = null;
+          for (const cand of candOffsets) {
+            const box = {
+              x1: cand.lx - 4,
+              y1: cand.ly - 2,
+              x2: cand.lx + textW + 6,
+              y2: cand.ly + textH + 2
+            };
+            if (box.x1 < x0 + 4 || box.x2 > x0 + w - 4 || box.y1 < y0 + 28 || box.y2 > y0 + h - 4) continue;
+            if (!placedBoxes.some((b) => boxesOverlap(box, b))) {
+              chosen = { ...cand, box };
+              break;
+            }
+          }
+
+          if (chosen) {
+            placedBoxes.push(chosen.box);
+            // Compute nearest point on label pill border to (px, py) for a clean leader line
+            const anchorX = Math.max(chosen.box.x1, Math.min(px, chosen.box.x2));
+            const anchorY = Math.max(chosen.box.y1, Math.min(py, chosen.box.y2));
+            const distToLabel = Math.hypot(anchorX - px, anchorY - py);
+            if (distToLabel > 6) {
+              const ux = (anchorX - px) / distToLabel;
+              const uy = (anchorY - py) / distToLabel;
+              const rRing = isCursorHit || isGuideHit ? 8 : 5;
+              ctx.strokeStyle = isGuideHit ? "rgba(251, 191, 36, 0.9)" : isCursorHit ? "rgba(34, 211, 238, 0.95)" : isSatObj ? "rgba(56, 189, 248, 0.9)" : "rgba(52, 211, 153, 0.85)";
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.moveTo(px + ux * rRing, py + uy * rRing);
+              ctx.lineTo(anchorX, anchorY);
+              ctx.stroke();
+            }
+
+            ctx.fillStyle = isGuideHit
+              ? "rgba(120, 53, 15, 0.92)"
+              : isCursorHit
+              ? "rgba(8, 51, 68, 0.94)"
+              : "rgba(2, 6, 23, 0.86)";
+            ctx.beginPath();
+            ctx.roundRect(chosen.box.x1, chosen.box.y1, chosen.box.x2 - chosen.box.x1, chosen.box.y2 - chosen.box.y1, 4);
+            ctx.fill();
+            ctx.strokeStyle = isGuideHit ? "rgba(251, 191, 36, 0.9)" : isCursorHit ? "rgba(34, 211, 238, 0.95)" : isSatObj ? "rgba(56, 189, 248, 0.8)" : "rgba(52, 211, 153, 0.65)";
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
+
+            ctx.fillStyle = isGuideHit ? "#fde68a" : isCursorHit ? "#ffffff" : "#e2e8f0";
+            ctx.textAlign = "left";
+            ctx.fillText(sat.name, chosen.lx, chosen.ly + 10);
+          }
+          ctx.restore();
+        }
+      }
+
+      // Draw Verified Satellites (skipped in AR Label Visible Objects mode except explicit search guide target)
+      const visibleCatalog = isArVisibleLabelMode ? [] : getFilteredCatalogSatellites().filter((sat) => {
         if (state.ar.active && !sat.aboveHorizon && state.guideTargetNorad !== sat.noradId) {
           return false;
         }
@@ -6599,6 +6852,10 @@
         window.addEventListener("click", unlockIosOrientationOnTap, true);
       }
       updateCompassUiStatus();
+      updateArCameraUi();
+      if (state.ar.desired) {
+        startArCamera(true);
+      }
       if (animFrameId) cancelAnimationFrame(animFrameId);
       state.time.lastFramePerfMs = performance.now();
       animFrameId = requestAnimationFrame(tickFrame);
