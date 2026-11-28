@@ -1,4 +1,4 @@
-const CACHE_NAME = "orbitalscope-pwa-v27";
+const CACHE_NAME = "orbitalscope-pwa-v28";
 const PRECACHE_URLS = [
   "./",
   "./index.html",

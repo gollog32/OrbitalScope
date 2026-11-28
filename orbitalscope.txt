@@ -282,8 +282,8 @@
           <button id="btnToggleArVisualTrack" type="button" onclick="toggleArVisualTracking()" class="px-2 py-1 rounded-full bg-cyan-950/85 hover:bg-cyan-900/90 backdrop-blur-md border border-cyan-400/60 font-mono-tech text-[10px] font-semibold text-cyan-200 transition shadow">
             Star Track: ON
           </button>
-          <button id="btnCycleArSensitivity" type="button" onclick="cycleArSensitivity()" class="px-2 py-1 rounded-full bg-amber-950/85 hover:bg-amber-900/90 backdrop-blur-md border border-amber-400/60 font-mono-tech text-[10px] font-semibold text-amber-200 transition shadow" title="Cycle night-sky star detection sensitivity (High / Med / Low)">
-            Sens: HIGH
+          <button id="btnCycleArSensitivity" type="button" onclick="cycleArSensitivity()" class="px-2 py-1 rounded-full bg-amber-950/85 hover:bg-amber-900/90 backdrop-blur-md border border-amber-400/60 font-mono-tech text-[10px] font-semibold text-amber-200 transition shadow" title="Cycle night-sky star detection sensitivity (Med / Low / High)">
+            Sens: MED
           </button>
         </div>
         <button id="iosAutoStartSensorOverlay" type="button" onclick="unlockSensorFromStartupOverlay()" class="hidden absolute inset-0 z-20 w-full h-full bg-slate-950/55 backdrop-blur-sm flex flex-col items-center justify-center gap-2 p-4 text-center cursor-pointer">
@@ -669,8 +669,8 @@
             <div class="flex items-center justify-between gap-2 bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-amber-500/35">
               <span class="text-amber-200">Night-Sky Sensitivity</span>
               <select id="selArSensitivity" onchange="setArSensitivity(this.value)" class="bg-slate-900 text-amber-200 border border-amber-500/40 rounded-lg px-2 py-0.5 text-[10px] font-mono-tech focus:outline-none">
-                <option value="high" selected>High (Faint Stars)</option>
-                <option value="med">Medium (Balanced)</option>
+                <option value="high">High (Faint Stars)</option>
+                <option value="med" selected>Medium (Balanced)</option>
                 <option value="low">Low (Brightest Only)</option>
               </select>
             </div>
@@ -2788,7 +2788,7 @@
         lastRenderPerfMs: 0,
         visualTrackEnabled: true,
         labelVisibleOnly: true,
-        sensitivity: "high",
+        sensitivity: "med",
         lastVisionPerfMs: 0,
         visionHz: 0,
         visionDurationMs: 14,
@@ -4463,6 +4463,33 @@
       }
     }
 
+    function isSatelliteSunlit(sat, timeMs) {
+      if (!sat || sat.isCelestial) return true;
+      const sun = SAT_BY_NORAD.get(90000);
+      if (!sun || typeof sun.raDeg !== "number" || typeof sun.decDeg !== "number") return true;
+      const jd = timeMs / 86400000.0 + 2440587.5;
+      const gmstDeg = normalizeAngle360(280.46061837 + 360.98564736629 * (jd - 2451545.0));
+
+      const sunRa = sun.raDeg * DEG2RAD;
+      const sunDec = sun.decDeg * DEG2RAD;
+      const sunUx = Math.cos(sunDec) * Math.cos(sunRa);
+      const sunUy = Math.cos(sunDec) * Math.sin(sunRa);
+      const sunUz = Math.sin(sunDec);
+
+      const rEarth = 6378.137;
+      const rSat = rEarth + Math.max(120, sat.altKm || 420);
+      const latR = (sat.latDeg || 0) * DEG2RAD;
+      const lonEci = ((sat.lonDeg || 0) + gmstDeg) * DEG2RAD;
+      const sx = rSat * Math.cos(latR) * Math.cos(lonEci);
+      const sy = rSat * Math.cos(latR) * Math.sin(lonEci);
+      const sz = rSat * Math.sin(latR);
+
+      const proj = sx * sunUx + sy * sunUy + sz * sunUz;
+      if (proj >= 0) return true; // Day side of Earth -> sunlit
+      const perpSq = rSat * rSat - proj * proj;
+      return perpSq > (rEarth * rEarth); // Outside Earth's cylindrical shadow cone -> sunlit
+    }
+
     function processArVisualStarTracking(nowPerfMs, viewW, viewH) {
       if (!state.ar.active || (!state.ar.visualTrackEnabled && !state.ar.labelVisibleOnly)) return;
       const vid = document.getElementById("arCameraVideo");
@@ -4583,8 +4610,8 @@
           const prevVal = arStackAccum[idx];
           const stacked = (prevVal > 0 ? prevVal * decay : luma * decay) + luma * addWeight;
           arStackAccum[idx] = stacked;
-          // Max-hold floor keeps bright fast-moving satellites (ISS, Starlink) instantly visible
-          const evalVal = Math.max(stacked, luma * 0.92);
+          // Use pure 8-frame gyro-compensated stack to suppress 1-frame ISO sensor speckles
+          const evalVal = stacked;
           arEvalBuf[idx] = evalVal;
 
           const tid = ty + Math.min(tilesX - 1, Math.floor(x / tileW));
@@ -4604,12 +4631,12 @@
         tileStd[t] = Math.sqrt(Math.max(0.7, tileSq[t] / cnt - m * m));
       }
 
-      // Noise-adaptive sensitivity thresholds (no high rigid floor that kills night stars!)
-      const sens = state.ar.sensitivity || "high";
-      const kPeak = sens === "high" ? 3.0 : sens === "med" ? 4.0 : 5.2;
-      const minAbsAboveBg = sens === "high" ? 5.5 : sens === "med" ? 9.0 : 14.0;
-      const minContrast = sens === "high" ? 4.0 : sens === "med" ? 6.5 : 10.0;
-      const kContrast = sens === "high" ? 2.2 : sens === "med" ? 2.8 : 3.5;
+      // Calibrated night-sky noise-adaptive sensitivity thresholds (default MED)
+      const sens = state.ar.sensitivity || "med";
+      const kPeak = sens === "high" ? 4.2 : sens === "med" ? 5.4 : 7.0;
+      const minAbsAboveBg = sens === "high" ? 10.5 : sens === "med" ? 16.0 : 24.0;
+      const minContrast = sens === "high" ? 8.0 : sens === "med" ? 12.0 : 18.0;
+      const kContrast = sens === "high" ? 3.0 : sens === "med" ? 3.8 : 4.8;
 
       // Exact 1-pixel stride scan for 3x3 local maxima with compact star profile
       const rawPeaks = [];
@@ -4672,21 +4699,35 @@
         }
       }
 
-      // Non-maximum suppression (merge detections within 12px) and keep top 32 brightest stars/planets/satellites
+      // Non-maximum suppression (merge within 12px) + reject dense foliage/horizon texture clusters (>=4 peaks within 34px)
       rawPeaks.sort((a, b) => b.snr - a.snr);
-      const detected = [];
+      const nmsPeaks = [];
       for (const pk of rawPeaks) {
         let tooClose = false;
-        for (const existing of detected) {
+        for (const existing of nmsPeaks) {
           if (Math.hypot(pk.x - existing.x, pk.y - existing.y) < 12) {
             tooClose = true;
             break;
           }
         }
         if (!tooClose) {
-          detected.push(pk);
-          if (detected.length >= 32) break;
+          nmsPeaks.push(pk);
+          if (nmsPeaks.length >= 48) break;
         }
+      }
+      const detected = [];
+      for (let i = 0; i < nmsPeaks.length; i++) {
+        const pk = nmsPeaks[i];
+        let neighbors = 0;
+        for (let j = 0; j < nmsPeaks.length; j++) {
+          if (i !== j && Math.hypot(pk.x - nmsPeaks[j].x, pk.y - nmsPeaks[j].y) < 34) {
+            neighbors++;
+          }
+        }
+        // Dense clusters of peaks are tree branches, rooflines, or noise patches - not isolated stars
+        if (neighbors >= 3) continue;
+        detected.push(pk);
+        if (detected.length >= 20) break;
       }
       state.ar.detectedStars = detected;
 
@@ -4785,13 +4826,18 @@
         state.ar.visualStatus = detected.length > 0 ? `${detected.length} pts` : "Dark/Wait";
       }
 
-      // Identify camera-detected visible objects + track-before-detect hysteresis (1.1s hold so labels never flicker)
+      // Identify camera-detected visible objects with Earth-shadow sunlit check + 4-frame confirmation (zero 1-frame flicker)
       if (state.ar.labelVisibleOnly) {
         const allVisibleDb = [];
+        const simNowMs = state.time.simTimeMs;
         for (let i = 0; i < state.livePositions.length; i++) {
           const obj = state.livePositions[i];
           if (!obj.aboveHorizon) continue;
           if ((obj.objectType === "blackhole" || obj.objectType === "deepspace") && state.guideTargetNorad !== obj.noradId) {
+            continue;
+          }
+          // Skip satellites inside Earth's shadow cone (they are dark and invisible at night)
+          if (!obj.isCelestial && state.guideTargetNorad !== obj.noradId && !isSatelliteSunlit(obj, simNowMs)) {
             continue;
           }
           const sp = projectSkyAzEl(obj.azDeg, obj.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
@@ -4799,8 +4845,8 @@
           allVisibleDb.push({ obj, sx: sp.x - state.ar.lastShiftDx, sy: sp.y - state.ar.lastShiftDy, rawSx: sp.x, rawSy: sp.y });
         }
 
-        const labelRadiusPx = 8.5 * scalePxPerDeg;
-        const satMatchRadiusPx = 6.0 * scalePxPerDeg;
+        const labelRadiusPx = 5.5 * scalePxPerDeg;
+        const satMatchRadiusPx = 3.0 * scalePxPerDeg;
         const usedNorads = new Set();
         const tracks = state.ar.persistentTracks;
 
@@ -4813,18 +4859,18 @@
             const isSat = !cand.obj.isCelestial;
             const maxR = isSat ? satMatchRadiusPx : labelRadiusPx;
             if (dPx > maxR) continue;
-            let visPenalty = 8;
+            let visPenalty = 10;
             if (cand.obj.objectType === "planet") {
-              visPenalty = -18;
+              visPenalty = -20;
             } else if (isSat) {
               const isStation = cand.obj.category === "Space Stations" || cand.obj.name.includes("ISS") || cand.obj.name.includes("CSS") || cand.obj.name.includes("TIANGONG") || cand.obj.name.includes("HST");
               const isStarlink = cand.obj.constellation === "Starlink" || cand.obj.name.includes("STARLINK");
-              visPenalty = isStation ? -14 : isStarlink ? 5 : (cand.obj.altKm && cand.obj.altKm < 1500 ? 7 : 14);
+              visPenalty = isStation ? -14 : isStarlink ? 8 : (cand.obj.altKm && cand.obj.altKm < 1500 ? 10 : 18);
             } else if (typeof cand.obj.vmag === "number") {
               visPenalty = cand.obj.vmag * 4.5;
             }
             const prevTr = tracks.get(cand.obj.noradId);
-            const hysteresisBonus = prevTr ? -8 : 0;
+            const hysteresisBonus = prevTr && prevTr.hits >= 4 ? -10 : 0;
             const score = dPx + visPenalty + hysteresisBonus;
             if (score < bestScore) {
               bestScore = score;
@@ -4837,8 +4883,8 @@
             tracks.set(bestItem.obj.noradId, {
               det,
               obj: bestItem.obj,
-              x: existing ? existing.x * 0.35 + det.x * 0.65 : det.x,
-              y: existing ? existing.y * 0.35 + det.y * 0.65 : det.y,
+              x: existing ? existing.x * 0.45 + det.x * 0.55 : det.x,
+              y: existing ? existing.y * 0.45 + det.y * 0.55 : det.y,
               snr: det.snr,
               hits: existing ? Math.min(12, existing.hits + 1) : 1,
               lastSeenMs: nowPerfMs
@@ -4846,11 +4892,12 @@
           }
         }
 
-        // Keep recently seen tracks smoothly across brief 1.1s noise dips using gyro-updated projection
-        const holdMs = 1100;
+        // Only display confirmed tracks (hits >= 4); prune unconfirmed 1-frame noise immediately after 260ms, hold confirmed tracks for 1.1s
         const labeledList = [];
         for (const [noradId, tr] of tracks.entries()) {
-          if (nowPerfMs - tr.lastSeenMs > holdMs) {
+          const ageMs = nowPerfMs - tr.lastSeenMs;
+          const isConfirmed = tr.hits >= 4;
+          if ((!isConfirmed && ageMs > 260) || (isConfirmed && ageMs > 1100)) {
             tracks.delete(noradId);
             continue;
           }
@@ -4863,7 +4910,9 @@
             tr.x = sp.x - state.ar.lastShiftDx;
             tr.y = sp.y - state.ar.lastShiftDy;
           }
-          labeledList.push(tr);
+          if (isConfirmed) {
+            labeledList.push(tr);
+          }
         }
         state.ar.visibleLabeledObjects = labeledList;
       } else {
@@ -6122,13 +6171,13 @@
       ctx.arc(cx, cy, cursorRadiusPx, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Draw Visual Star Alignment brackets around detected real-sky point sources in AR mode
-      if (state.ar.active && state.ar.visualTrackEnabled && state.ar.detectedStars.length > 0) {
+      // Draw Visual Star Alignment brackets only around matched real-sky stars/planets in AR mode (no clutter on foliage/noise)
+      if (state.ar.active && state.ar.visualTrackEnabled && state.ar.matchedPairs.length > 0) {
         ctx.save();
-        for (const det of state.ar.detectedStars) {
-          const matched = state.ar.matchedPairs.find((mp) => mp.d === det);
-          ctx.strokeStyle = matched ? "rgba(52, 211, 153, 0.9)" : "rgba(56, 189, 248, 0.45)";
-          ctx.lineWidth = matched ? 1.4 : 1.0;
+        for (const matched of state.ar.matchedPairs) {
+          const det = matched.d;
+          ctx.strokeStyle = "rgba(52, 211, 153, 0.9)";
+          ctx.lineWidth = 1.4;
           const r = matched ? 8 : 6;
           const dx = x0 + det.x;
           const dy = y0 + det.y;
