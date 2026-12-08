@@ -2788,6 +2788,11 @@
         detectedStars: [],
         visibleLabeledObjects: [],
         persistentTracks: new Map(),
+        pointTracks: [],
+        nextPointTrackId: 1,
+        localOffsetX: 0,
+        localOffsetY: 0,
+        smoothPanRateDegSec: 0,
         visualStatus: "Scanning"
       },
       livePositions: [],
@@ -4355,6 +4360,10 @@
       if (!state.ar.labelVisibleOnly) {
         state.ar.visibleLabeledObjects = [];
         state.ar.persistentTracks.clear();
+        state.ar.pointTracks = [];
+        state.ar.localOffsetX = 0;
+        state.ar.localOffsetY = 0;
+        state.ar.smoothPanRateDegSec = 0;
         resetArVisionStack();
       }
       updateArCameraUi();
@@ -4413,10 +4422,14 @@
       }
     }
 
-    function isSatelliteSunlit(sat, timeMs) {
-      if (!sat || sat.isCelestial) return true;
+    function getSatelliteVisibilityInfo(sat, timeMs, obs) {
+      if (!sat || sat.isCelestial) {
+        return { sunlit: true, estVmag: typeof sat?.vmag === "number" ? sat.vmag : 2.0 };
+      }
       const sun = SAT_BY_NORAD.get(90000);
-      if (!sun || typeof sun.raDeg !== "number" || typeof sun.decDeg !== "number") return true;
+      if (!sun || typeof sun.raDeg !== "number" || typeof sun.decDeg !== "number") {
+        return { sunlit: true, estVmag: 4.5 };
+      }
       const jd = timeMs / 86400000.0 + 2440587.5;
       const gmstDeg = normalizeAngle360(280.46061837 + 360.98564736629 * (jd - 2451545.0));
 
@@ -4427,7 +4440,8 @@
       const sunUz = Math.sin(sunDec);
 
       const rEarth = 6378.137;
-      const rSat = rEarth + Math.max(120, sat.altKm || 420);
+      const altKm = Math.max(120, sat.altKm || 420);
+      const rSat = rEarth + altKm;
       const latR = (sat.latDeg || 0) * DEG2RAD;
       const lonEci = ((sat.lonDeg || 0) + gmstDeg) * DEG2RAD;
       const sx = rSat * Math.cos(latR) * Math.cos(lonEci);
@@ -4435,9 +4449,67 @@
       const sz = rSat * Math.sin(latR);
 
       const proj = sx * sunUx + sy * sunUy + sz * sunUz;
-      if (proj >= 0) return true;
-      const perpSq = rSat * rSat - proj * proj;
-      return perpSq > (rEarth * rEarth);
+      if (proj < 0) {
+        const perpSq = rSat * rSat - proj * proj;
+        if (perpSq <= rEarth * rEarth) {
+          return { sunlit: false, estVmag: 99 };
+        }
+      }
+
+      // Observer ECI position for solar phase angle and slant range
+      const obsLatR = ((obs && typeof obs.lat === "number") ? obs.lat : 28.57) * DEG2RAD;
+      const obsLonEci = (((obs && typeof obs.lon === "number") ? obs.lon : -80.65) + gmstDeg) * DEG2RAD;
+      const rObs = rEarth + ((obs && obs.altMeters) ? obs.altMeters / 1000.0 : 0);
+      const ox = rObs * Math.cos(obsLatR) * Math.cos(obsLonEci);
+      const oy = rObs * Math.cos(obsLatR) * Math.sin(obsLonEci);
+      const oz = rObs * Math.sin(obsLatR);
+
+      const toObsX = ox - sx;
+      const toObsY = oy - sy;
+      const toObsZ = oz - sz;
+      const rangeKm = Math.max(120, Math.hypot(toObsX, toObsY, toObsZ));
+      const uoX = toObsX / rangeKm;
+      const uoY = toObsY / rangeKm;
+      const uoZ = toObsZ / rangeKm;
+
+      // Solar phase angle phi (0 = full illumination behind observer, pi = backlit)
+      const cosPhi = Math.max(-1, Math.min(1, uoX * sunUx + uoY * sunUy + uoZ * sunUz));
+      const phi = Math.acos(cosPhi);
+      const phaseFunc = Math.max(0.015, (Math.sin(phi) + (Math.PI - phi) * cosPhi) / Math.PI);
+
+      // Standard intrinsic magnitude H at 1000 km range, full phase
+      const nameUp = (sat.name || "").toUpperCase();
+      let hStd = 4.8;
+      if (sat.noradId === 25544 || nameUp.includes("ISS") || nameUp.includes("ZARYA")) {
+        hStd = -1.3;
+      } else if (nameUp.includes("CSS") || nameUp.includes("TIANGONG")) {
+        hStd = -0.3;
+      } else if (sat.noradId === 20580 || nameUp.includes("HST") || nameUp.includes("HUBBLE")) {
+        hStd = 1.8;
+      } else if (sat.category === "Space Stations") {
+        hStd = 1.2;
+      } else if (sat.constellation === "Starlink" || nameUp.includes("STARLINK")) {
+        hStd = 6.0;
+      } else if (
+        nameUp.includes("ONEWEB") || nameUp.includes("KUIPER") ||
+        nameUp.includes("QIANFAN") || nameUp.includes("IRIDIUM") ||
+        nameUp.includes("GLOBALSTAR") || nameUp.includes("ORBCOMM")
+      ) {
+        hStd = 5.6;
+      } else if (nameUp.includes("R/B") || nameUp.includes("DEB")) {
+        hStd = 4.5;
+      } else if (sat.isGeoStationary || altKm > 30000) {
+        hStd = 6.5;
+      } else if (altKm > 3000) {
+        hStd = 7.5;
+      }
+
+      const estVmag = hStd + 5.0 * Math.log10(rangeKm / 1000.0) - 2.5 * Math.log10(phaseFunc);
+      return { sunlit: true, estVmag };
+    }
+
+    function isSatelliteSunlit(sat, timeMs) {
+      return getSatelliteVisibilityInfo(sat, timeMs, state.observer).sunlit;
     }
 
     function processArVisualStarTracking(nowPerfMs, viewW, viewH) {
@@ -4474,13 +4546,18 @@
         state.ar.stackFrames = 0;
       }
 
-      // Gyro-compensated frame shift for 8-frame low-light stacking
+      // Gyro-compensated frame shift for 8-frame low-light stacking + pan rate tracking
       const dAzPan = normalizeLon180(state.pointing.az - (state.ar.lastAzForStack || state.pointing.az));
       const dElPan = state.pointing.el - (state.ar.lastElForStack || state.pointing.el);
       state.ar.lastAzForStack = state.pointing.az;
       state.ar.lastElForStack = state.pointing.el;
 
       const cosElNow = Math.max(0.2, Math.cos(state.pointing.el * DEG2RAD));
+      const dtSecFrame = Math.max(0.05, Math.min(1.0, dtMs / 1000.0));
+      const instPanRate = Math.hypot(dAzPan * cosElNow, dElPan) / dtSecFrame;
+      state.ar.smoothPanRateDegSec = state.ar.smoothPanRateDegSec * 0.72 + instPanRate * 0.28;
+      const isPhoneSteady = state.ar.smoothPanRateDegSec < 1.8;
+
       const pxPerDegVision = Math.min(aw, ah) / state.pointing.fov;
       const shiftX = Math.round(-(dAzPan * cosElNow) * pxPerDegVision);
       const shiftY = Math.round(dElPan * pxPerDegVision);
@@ -4585,18 +4662,38 @@
       const cx = viewW * 0.5;
       const cy = viewH * 0.5;
       const scalePxPerDeg = Math.min(viewW, viewH) / state.pointing.fov;
-      const fz0 = Math.sin(state.pointing.el * DEG2RAD);
-      const uz0 = Math.cos(state.pointing.el * DEG2RAD);
 
-      // Helper to compute sky elevation of a detected pixel (rejects ground, trees, and streetlights at/below horizon)
-      function pixelElevationDeg(px, py) {
+      // Exact inverse of projectSkyAzEl: maps detected pixel (px, py) to sky (azDeg, elDeg)
+      const az0Rad = state.pointing.az * DEG2RAD;
+      const el0Rad = state.pointing.el * DEG2RAD;
+      const fx0 = Math.cos(el0Rad) * Math.sin(az0Rad);
+      const fy0 = Math.cos(el0Rad) * Math.cos(az0Rad);
+      const fz0 = Math.sin(el0Rad);
+      const rx0 = Math.cos(az0Rad);
+      const ry0 = -Math.sin(az0Rad);
+      const ux0 = ry0 * fz0;
+      const uy0 = -rx0 * fz0;
+      const uz0 = rx0 * fy0 - ry0 * fx0;
+
+      function pixelToSkyAzEl(px, py) {
         const dxDeg = (px - cx) / scalePxPerDeg;
         const dyDeg = (cy - py) / scalePxPerDeg;
         const rDeg = Math.hypot(dxDeg, dyDeg);
-        if (rDeg < 1e-4) return state.pointing.el;
+        if (rDeg < 1e-4) {
+          return { azDeg: state.pointing.az, elDeg: state.pointing.el };
+        }
         const angRad = Math.min(Math.PI * 0.49, rDeg * DEG2RAD);
-        const vz = Math.max(-1, Math.min(1, fz0 * Math.cos(angRad) + uz0 * (dyDeg / rDeg) * Math.sin(angRad)));
-        return Math.asin(vz) * RAD2DEG;
+        const cosA = Math.cos(angRad);
+        const sinA = Math.sin(angRad);
+        const nx = dxDeg / rDeg;
+        const ny = dyDeg / rDeg;
+        const vx = fx0 * cosA + (rx0 * nx + ux0 * ny) * sinA;
+        const vy = fy0 * cosA + (ry0 * nx + uy0 * ny) * sinA;
+        const vz = Math.max(-1, Math.min(1, fz0 * cosA + (uz0 * ny) * sinA));
+        return {
+          azDeg: normalizeAngle360(Math.atan2(vx, vy) * RAD2DEG),
+          elDeg: Math.asin(vz) * RAD2DEG
+        };
       }
 
       const rawPeaks = [];
@@ -4649,12 +4746,17 @@
           if (wSum <= 0) continue;
           const vx = (cxSum / wSum / aw) * viewW;
           const vy = (cySum / wSum / ah) * viewH;
+          const skyPos = pixelToSkyAzEl(vx, vy);
           // Ignore ground/horizon clutter below +1.5 deg elevation
-          if (pixelElevationDeg(vx, vy) < 1.5) continue;
+          if (skyPos.elDeg < 1.5) continue;
           rawPeaks.push({
             x: vx,
             y: vy,
+            azDeg: skyPos.azDeg,
+            elDeg: skyPos.elDeg,
             snr: contrast / Math.max(0.8, lStd),
+            flux: wSum,
+            mInst: -2.5 * Math.log10(Math.max(1.0, wSum)),
             val
           });
         }
@@ -4691,45 +4793,163 @@
       }
       state.ar.detectedStars = detected;
 
-      // Match every visible sky point of light in the app window to its above-horizon database star, planet, or sunlit satellite
-      const allVisibleDb = [];
+      // FIX 1: Track each detected sky point independently in gyro-compensated (Az, El) to measure angular velocity
+      const pointTracks = state.ar.pointTracks;
+      const usedTrackIds = new Set();
+
+      for (const det of detected) {
+        let bestTr = null;
+        let bestAng = 1.35;
+        for (const pt of pointTracks) {
+          if (usedTrackIds.has(pt.id)) continue;
+          const cosMidEl = Math.max(0.15, Math.cos(((det.elDeg + pt.elDeg) * 0.5) * DEG2RAD));
+          const dAz = normalizeLon180(det.azDeg - pt.azDeg) * cosMidEl;
+          const dEl = det.elDeg - pt.elDeg;
+          const ang = Math.hypot(dAz, dEl);
+          if (ang < bestAng) {
+            bestAng = ang;
+            bestTr = pt;
+          }
+        }
+        if (bestTr) {
+          usedTrackIds.add(bestTr.id);
+          bestTr.x = bestTr.x * 0.45 + det.x * 0.55;
+          bestTr.y = bestTr.y * 0.45 + det.y * 0.55;
+          bestTr.azDeg = det.azDeg;
+          bestTr.elDeg = det.elDeg;
+          bestTr.snr = bestTr.snr * 0.4 + det.snr * 0.6;
+          bestTr.flux = bestTr.flux * 0.4 + det.flux * 0.6;
+          bestTr.mInst = -2.5 * Math.log10(Math.max(1.0, bestTr.flux));
+          bestTr.val = det.val;
+          bestTr.det = det;
+          bestTr.hits = Math.min(20, bestTr.hits + 1);
+          bestTr.lastSeenMs = nowPerfMs;
+          bestTr.samples.push({ tMs: nowPerfMs, azDeg: det.azDeg, elDeg: det.elDeg });
+          while (bestTr.samples.length > 2 && (nowPerfMs - bestTr.samples[0].tMs > 2200 || bestTr.samples.length > 24)) {
+            bestTr.samples.shift();
+          }
+        } else {
+          const newId = state.ar.nextPointTrackId++;
+          usedTrackIds.add(newId);
+          pointTracks.push({
+            id: newId,
+            x: det.x,
+            y: det.y,
+            azDeg: det.azDeg,
+            elDeg: det.elDeg,
+            snr: det.snr,
+            flux: det.flux,
+            mInst: det.mInst,
+            val: det.val,
+            det,
+            hits: 1,
+            lastSeenMs: nowPerfMs,
+            samples: [{ tMs: nowPerfMs, azDeg: det.azDeg, elDeg: det.elDeg }],
+            motionReady: false,
+            vEastDegSec: 0,
+            vNorthDegSec: 0,
+            speedDegSec: 0,
+            matchedNoradId: null
+          });
+        }
+      }
+
+      // Prune expired pointTracks and estimate sky angular velocity via linear regression over 0.75-2.2s
+      const activePointTracks = [];
+      for (const pt of pointTracks) {
+        const ageMs = nowPerfMs - pt.lastSeenMs;
+        if ((pt.hits < 4 && ageMs > 240) || (pt.hits >= 4 && ageMs > 450)) continue;
+        if (!usedTrackIds.has(pt.id)) {
+          const spPt = projectSkyAzEl(pt.azDeg, pt.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
+          if (!spPt.visible || spPt.x < 6 || spPt.x > viewW - 6 || spPt.y < 6 || spPt.y > viewH - 6) continue;
+          pt.x = spPt.x;
+          pt.y = spPt.y;
+        }
+        const n = pt.samples.length;
+        const spanMs = n >= 2 ? (pt.samples[n - 1].tMs - pt.samples[0].tMs) : 0;
+        if (n >= 4 && spanMs >= 750) {
+          const t0 = pt.samples[0].tMs;
+          const azRef = pt.samples[0].azDeg;
+          let sumT = 0, sumAz = 0, sumEl = 0;
+          for (let i = 0; i < n; i++) {
+            sumT += (pt.samples[i].tMs - t0) * 0.001;
+            sumAz += normalizeLon180(pt.samples[i].azDeg - azRef);
+            sumEl += pt.samples[i].elDeg;
+          }
+          const meanT = sumT / n;
+          const meanAz = sumAz / n;
+          const meanEl = sumEl / n;
+          let varT = 0, covAz = 0, covEl = 0;
+          for (let i = 0; i < n; i++) {
+            const dt = (pt.samples[i].tMs - t0) * 0.001 - meanT;
+            const dAz = normalizeLon180(pt.samples[i].azDeg - azRef) - meanAz;
+            const dEl = pt.samples[i].elDeg - meanEl;
+            varT += dt * dt;
+            covAz += dt * dAz;
+            covEl += dt * dEl;
+          }
+          if (varT > 1e-4) {
+            const slopeAz = covAz / varT;
+            const slopeEl = covEl / varT;
+            pt.vEastDegSec = slopeAz * Math.max(0.15, Math.cos(meanEl * DEG2RAD));
+            pt.vNorthDegSec = slopeEl;
+            pt.speedDegSec = Math.hypot(pt.vEastDegSec, pt.vNorthDegSec);
+            pt.motionReady = true;
+          }
+        }
+        activePointTracks.push(pt);
+      }
+      state.ar.pointTracks = activePointTracks;
+
+      // Build candidate lists: celestial (stars/planets/Moon) and sunlit satellites with apparent Vmag (FIX 2)
+      const celestialCands = [];
+      const satCands = [];
       const simNowMs = state.time.simTimeMs;
+      const obs = state.observer;
       for (let i = 0; i < state.livePositions.length; i++) {
         const obj = state.livePositions[i];
         if (!obj.aboveHorizon) continue;
         if (obj.objectType === "blackhole" || obj.objectType === "deepspace") continue;
-        if (!obj.isCelestial && !isSatelliteSunlit(obj, simNowMs)) continue;
         const sp = projectSkyAzEl(obj.azDeg, obj.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
-        if (!sp.visible || sp.x < -10 || sp.x > viewW + 10 || sp.y < -10 || sp.y > viewH + 10) continue;
-        allVisibleDb.push({ obj, sx: sp.x, sy: sp.y });
+        if (!sp.visible || sp.x < -12 || sp.x > viewW + 12 || sp.y < -12 || sp.y > viewH + 12) continue;
+        if (obj.isCelestial) {
+          if (obj.noradId === 90000) continue;
+          celestialCands.push({ obj, sx: sp.x, sy: sp.y, estVmag: typeof obj.vmag === "number" ? obj.vmag : 4.5 });
+        } else {
+          const visInfo = getSatelliteVisibilityInfo(obj, simNowMs, obs);
+          if (!visInfo.sunlit || visInfo.estVmag > 6.2) continue;
+          satCands.push({ obj, sx: sp.x, sy: sp.y, estVmag: visInfo.estVmag });
+        }
       }
 
       const labelRadiusPx = 5.5 * scalePxPerDeg;
-      const satMatchRadiusPx = 3.0 * scalePxPerDeg;
+      const brightStarMaxVmag = sens === "high" ? 4.8 : 4.2;
       const usedNorads = new Set();
+      const matchedTrackIds = new Set();
       const tracks = state.ar.persistentTracks;
+      const matchAssignments = [];
 
-      for (const det of detected) {
+      // Sort pointTracks brightest-first so the brightest stars claim their true counterparts first
+      const sortedTracks = [...activePointTracks].sort((a, b) => b.snr - a.snr);
+
+      // FIX 3 - PASS 1: Match stationary points to planets, Moon, and bright stars first
+      const offsetSamplesX = [];
+      const offsetSamplesY = [];
+      const zpSamples = [];
+
+      for (const pt of sortedTracks) {
+        // Skip points that are clearly moving across the sky when phone is held steady
+        if (pt.motionReady && isPhoneSteady && pt.speedDegSec >= 0.22) continue;
         let bestItem = null;
         let bestScore = Infinity;
-        for (const cand of allVisibleDb) {
+        for (const cand of celestialCands) {
           if (usedNorads.has(cand.obj.noradId)) continue;
-          const dPx = Math.hypot(cand.sx - det.x, cand.sy - det.y);
-          const isSat = !cand.obj.isCelestial;
-          const maxR = isSat ? satMatchRadiusPx : labelRadiusPx;
-          if (dPx > maxR) continue;
-          let visPenalty = 10;
-          if (cand.obj.objectType === "planet") {
-            visPenalty = -20;
-          } else if (isSat) {
-            const isStation = cand.obj.category === "Space Stations" || cand.obj.name.includes("ISS") || cand.obj.name.includes("CSS") || cand.obj.name.includes("TIANGONG") || cand.obj.name.includes("HST");
-            const isStarlink = cand.obj.constellation === "Starlink" || cand.obj.name.includes("STARLINK");
-            visPenalty = isStation ? -14 : isStarlink ? 8 : (cand.obj.altKm && cand.obj.altKm < 1500 ? 10 : 18);
-          } else if (typeof cand.obj.vmag === "number") {
-            visPenalty = cand.obj.vmag * 4.5;
-          }
-          const prevTr = tracks.get(cand.obj.noradId);
-          const hysteresisBonus = prevTr && prevTr.hits >= 4 ? -10 : 0;
+          const isPlanetOrMoon = cand.obj.objectType === "planet";
+          if (!isPlanetOrMoon && cand.estVmag > brightStarMaxVmag) continue;
+          const dPx = Math.hypot(cand.sx - pt.x, cand.sy - pt.y);
+          if (dPx > labelRadiusPx) continue;
+          const visPenalty = isPlanetOrMoon ? -20 : cand.estVmag * 4.5;
+          const hysteresisBonus = pt.matchedNoradId === cand.obj.noradId ? -12 : 0;
           const score = dPx + visPenalty + hysteresisBonus;
           if (score < bestScore) {
             bestScore = score;
@@ -4738,39 +4958,149 @@
         }
         if (bestItem) {
           usedNorads.add(bestItem.obj.noradId);
-          const existing = tracks.get(bestItem.obj.noradId);
-          tracks.set(bestItem.obj.noradId, {
-            det,
-            obj: bestItem.obj,
-            x: existing ? existing.x * 0.45 + det.x * 0.55 : det.x,
-            y: existing ? existing.y * 0.45 + det.y * 0.55 : det.y,
-            snr: det.snr,
-            hits: existing ? Math.min(12, existing.hits + 1) : 1,
-            lastSeenMs: nowPerfMs
-          });
+          matchedTrackIds.add(pt.id);
+          pt.matchedNoradId = bestItem.obj.noradId;
+          matchAssignments.push({ pt, cand: bestItem });
+          if (pt.hits >= 2 && (bestItem.obj.objectType === "planet" || bestItem.estVmag <= 3.5)) {
+            offsetSamplesX.push(pt.x - bestItem.sx);
+            offsetSamplesY.push(pt.y - bestItem.sy);
+          }
+          if (pt.hits >= 2 && bestItem.estVmag >= -1.5 && bestItem.estVmag <= 4.5) {
+            zpSamples.push(bestItem.estVmag - pt.mInst);
+          }
         }
       }
 
-      // Only label confirmed visible points of light (hits >= 4); drop quickly (450ms) if no longer visible in window
-      const labeledList = [];
-      for (const [noradId, tr] of tracks.entries()) {
-        const ageMs = nowPerfMs - tr.lastSeenMs;
-        const isConfirmed = tr.hits >= 4;
-        if ((!isConfirmed && ageMs > 240) || (isConfirmed && ageMs > 450)) {
-          tracks.delete(noradId);
-          continue;
-        }
-        if (!usedNorads.has(noradId)) {
-          const sp = projectSkyAzEl(tr.obj.azDeg, tr.obj.elDeg, cx, cy, viewW, viewH, state.pointing.fov);
-          if (!sp.visible || sp.x < 6 || sp.x > viewW - 6 || sp.y < 6 || sp.y > viewH - 6) {
-            tracks.delete(noradId);
-            continue;
+      // Compute median local pointing offset and frame photometric zero-point from Pass 1 matches
+      function medianVal(arr) {
+        if (!arr.length) return 0;
+        const s = [...arr].sort((a, b) => a - b);
+        const mid = Math.floor(s.length / 2);
+        return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) * 0.5;
+      }
+
+      const maxOffPx = 4.5 * scalePxPerDeg;
+      if (offsetSamplesX.length > 0) {
+        const medX = Math.max(-maxOffPx, Math.min(maxOffPx, medianVal(offsetSamplesX)));
+        const medY = Math.max(-maxOffPx, Math.min(maxOffPx, medianVal(offsetSamplesY)));
+        state.ar.localOffsetX = state.ar.localOffsetX * 0.55 + medX * 0.45;
+        state.ar.localOffsetY = state.ar.localOffsetY * 0.55 + medY * 0.45;
+      } else {
+        state.ar.localOffsetX *= 0.85;
+        state.ar.localOffsetY *= 0.85;
+      }
+      const offX = state.ar.localOffsetX;
+      const offY = state.ar.localOffsetY;
+      const frameZp = zpSamples.length > 0 ? medianVal(zpSamples) : null;
+
+      // PASS 1b: Match remaining stationary points against fainter catalog stars using the corrected offset
+      const faintStarRadiusPx = offsetSamplesX.length > 0 ? 2.2 * scalePxPerDeg : 3.2 * scalePxPerDeg;
+      for (const pt of sortedTracks) {
+        if (matchedTrackIds.has(pt.id)) continue;
+        if (pt.motionReady && isPhoneSteady && pt.speedDegSec >= 0.22) continue;
+        const obsVmag = frameZp !== null ? (pt.mInst + frameZp) : null;
+        let bestItem = null;
+        let bestScore = Infinity;
+        for (const cand of celestialCands) {
+          if (usedNorads.has(cand.obj.noradId)) continue;
+          if (cand.estVmag > 5.5) continue;
+          const dPx = Math.hypot((cand.sx + offX) - pt.x, (cand.sy + offY) - pt.y);
+          if (dPx > faintStarRadiusPx) continue;
+          if (obsVmag !== null && (cand.estVmag - obsVmag) > 2.5) continue;
+          const magPenalty = obsVmag !== null ? Math.abs(cand.estVmag - obsVmag) * 5.0 : cand.estVmag * 4.5;
+          const hysteresisBonus = pt.matchedNoradId === cand.obj.noradId ? -10 : 0;
+          const score = dPx + magPenalty + hysteresisBonus;
+          if (score < bestScore) {
+            bestScore = score;
+            bestItem = cand;
           }
-          tr.x = sp.x;
-          tr.y = sp.y;
         }
-        if (isConfirmed) {
-          labeledList.push(tr);
+        if (bestItem) {
+          usedNorads.add(bestItem.obj.noradId);
+          matchedTrackIds.add(pt.id);
+          pt.matchedNoradId = bestItem.obj.noradId;
+          matchAssignments.push({ pt, cand: bestItem });
+        }
+      }
+
+      // FIX 3 - PASS 2: Match ONLY remaining unmatched points to sunlit satellites with tight corrected radius,
+      // velocity-vector verification (FIX 1), and observed-vs-expected brightness gating (FIX 2)
+      const satMatchRadiusPx = (offsetSamplesX.length > 0 ? 1.8 : 2.5) * scalePxPerDeg;
+      for (const pt of sortedTracks) {
+        if (matchedTrackIds.has(pt.id)) continue;
+        const obsVmag = frameZp !== null ? (pt.mInst + frameZp) : null;
+        let bestItem = null;
+        let bestScore = Infinity;
+
+        for (const cand of satCands) {
+          if (usedNorads.has(cand.obj.noradId)) continue;
+          const dPx = Math.hypot((cand.sx + offX) - pt.x, (cand.sy + offY) - pt.y);
+          if (dPx > satMatchRadiusPx) continue;
+
+          const isVeryBrightSat = cand.estVmag <= 1.8;
+
+          // FIX 2: Observed vs. expected apparent brightness gate
+          if (obsVmag !== null && (cand.estVmag - obsVmag) > 2.2) continue;
+          if (obsVmag === null && pt.snr > 22 && cand.estVmag > 3.5) continue;
+
+          // FIX 1: Motion & velocity-vector gate
+          let velPenalty = 0;
+          if (isVeryBrightSat) {
+            // Bright passes (ISS/Tiangong/HST) can match once confirmed, unless clearly stationary
+            if (pt.motionReady && isPhoneSteady && pt.speedDegSec < 0.08) continue;
+          } else {
+            // Operational satellites (Starlink, OneWeb, Kuiper, etc.) MUST be visibly moving on the predicted vector
+            if (!pt.motionReady || !isPhoneSteady || pt.speedDegSec < 0.16) continue;
+          }
+
+          if (pt.motionReady && isPhoneSteady && pt.speedDegSec >= 0.12) {
+            const futureSat = propagateSatellite(cand.obj, simNowMs + 2000, obs, false);
+            const predVEast = normalizeLon180(futureSat.azDeg - cand.obj.azDeg) * Math.max(0.15, Math.cos(cand.obj.elDeg * DEG2RAD)) * 0.5;
+            const predVNorth = (futureSat.elDeg - cand.obj.elDeg) * 0.5;
+            const predSpeed = Math.hypot(predVEast, predVNorth);
+            if (predSpeed < 0.05) {
+              if (!isVeryBrightSat) continue;
+            } else {
+              const cosDir = (pt.vEastDegSec * predVEast + pt.vNorthDegSec * predVNorth) / Math.max(1e-6, pt.speedDegSec * predSpeed);
+              const speedRatio = pt.speedDegSec / predSpeed;
+              if (cosDir < 0.55 || speedRatio < 0.35 || speedRatio > 2.8) continue;
+              velPenalty = (1.0 - cosDir) * 14.0;
+            }
+          }
+
+          const magPenalty = obsVmag !== null ? Math.abs(cand.estVmag - obsVmag) * 7.0 : Math.max(0, cand.estVmag) * 3.5;
+          const hysteresisBonus = pt.matchedNoradId === cand.obj.noradId ? -10 : 0;
+          const score = dPx + magPenalty + velPenalty + hysteresisBonus;
+          if (score < bestScore) {
+            bestScore = score;
+            bestItem = cand;
+          }
+        }
+
+        if (bestItem) {
+          usedNorads.add(bestItem.obj.noradId);
+          matchedTrackIds.add(pt.id);
+          pt.matchedNoradId = bestItem.obj.noradId;
+          matchAssignments.push({ pt, cand: bestItem });
+        }
+      }
+
+      // Sync matched tracks into persistentTracks and expose only confirmed (hits >= 4) visible objects
+      tracks.clear();
+      const labeledList = [];
+      for (const { pt, cand } of matchAssignments) {
+        const entry = {
+          det: pt.det,
+          obj: cand.obj,
+          x: pt.x,
+          y: pt.y,
+          snr: pt.snr,
+          hits: pt.hits,
+          lastSeenMs: pt.lastSeenMs
+        };
+        tracks.set(cand.obj.noradId, entry);
+        if (pt.hits >= 4) {
+          labeledList.push(entry);
         }
       }
       state.ar.visibleLabeledObjects = labeledList;
@@ -4799,6 +5129,10 @@
       state.ar.detectedStars = [];
       state.ar.visibleLabeledObjects = [];
       state.ar.persistentTracks.clear();
+      state.ar.pointTracks = [];
+      state.ar.localOffsetX = 0;
+      state.ar.localOffsetY = 0;
+      state.ar.smoothPanRateDegSec = 0;
       if (!preserveSubOptions) {
         state.ar.desired = false;
         state.ar.labelVisibleOnly = false;
